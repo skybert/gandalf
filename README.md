@@ -24,12 +24,20 @@ instance, all `gh` commands that it executes are printed here.
 
 # Gandalf commands
 
-- `gandalf-list-prs` lists all PRs that the user has been assigned, or
-  has created. Hitting `RET` on any of these opens the PR in a
-  dedicated buffer using `gandalf-view-pr`. Hitting `g` updates the list.
-- `gandalf-view-pr` when invoked manually, prompts for a URI to a
-  PR. Gandalf uses `gh` to get the actual data and renders these in a
-  dedicated Emacs buffer. Hitting `g` updates the PR buffer.
+## gandalf-list-prs
+
+Lists all PRs that the user has been assigned, or has created. Hitting
+`RET` on any of these opens the PR in a dedicated buffer using
+`gandalf-view-pr`. Hitting `g` updates the list.
+  
+## gandalf-view-pr
+
+When invoked manually, prompts for a URI to a PR. Gandalf uses `gh` to
+get the actual data and renders these in a dedicated Emacs
+buffer. Hitting `g` updates the PR buffer.
+
+By default, all resolved threads are collapsed. All unresolved threads
+are fully expanded.
 
 # Installation
 

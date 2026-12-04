@@ -880,6 +880,9 @@ For example \"repo:OWNER/REPO\" or \"label:bug\"."
 (defvar-local gandalf--folded nil "Keys of folded sections.")
 (defvar-local gandalf--unfolded nil
   "Keys of sections the user unfolded that would start folded.")
+(defvar-local gandalf--auto-folded nil
+  "Keys of threads folded because they are resolved, not by the user.
+Such a thread is unfolded again when it becomes unresolved.")
 (defvar-local gandalf--thread-info nil
   "Hash table mapping the id of a thread's first comment to its GraphQL data.
 The data has the keys id, isResolved, viewerCanResolve,
@@ -1578,9 +1581,17 @@ Resolved threads start folded, like on GitHub."
          (root (car thread))
          (info (gandalf--thread-of root))
          (key (format "thread:%s" (alist-get 'id root))))
-    (when (and (alist-get 'isResolved info)
-               (not (member key gandalf--unfolded)))
-      (cl-pushnew key gandalf--folded :test #'equal))
+    ;; Resolved threads start folded, unresolved ones expanded, unless
+    ;; the user has toggled them.
+    (cond ((and (alist-get 'isResolved info)
+                (not (member key gandalf--unfolded))
+                (not (member key gandalf--folded)))
+           (push key gandalf--folded)
+           (push key gandalf--auto-folded))
+          ((and (not (alist-get 'isResolved info))
+                (member key gandalf--auto-folded))
+           (setq gandalf--folded (delete key gandalf--folded)
+                 gandalf--auto-folded (delete key gandalf--auto-folded))))
     (dolist (c thread)
       (gandalf--insert-comment c))
     (when (alist-get 'isResolved info)
@@ -1693,6 +1704,7 @@ Resolved threads start folded, like on GitHub."
         (setq ov (get-text-property (line-beginning-position) 'gandalf-fold))))
     (when ov
       (let ((key (overlay-get ov 'gandalf-section)))
+        (setq gandalf--auto-folded (delete key gandalf--auto-folded))
         (if (overlay-get ov 'invisible)
             (progn (gandalf--fold ov nil)
                    (setq gandalf--folded (delete key gandalf--folded))
@@ -2029,7 +2041,8 @@ On a comment, reply to its thread instead."
                           ;; Fold on resolve, unfold on unresolve.
                           (if resolve
                               (setq gandalf--unfolded (delete key gandalf--unfolded))
-                            (setq gandalf--folded (delete key gandalf--folded)))
+                            (setq gandalf--folded (delete key gandalf--folded)
+                                  gandalf--auto-folded (delete key gandalf--auto-folded)))
                           (gandalf--message "Conversation %s" (if resolve "resolved" "unresolved"))
                           (gandalf-refresh))))))
 

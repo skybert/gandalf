@@ -676,6 +676,38 @@ Binary files a/logo.png and b/logo.png differ
                                                      (search-forward "Old remark") (point)))))
         (kill-buffer buf)))))
 
+;; Resolution state can change elsewhere between refreshes.
+(ert-deftest gandalf-test-resolved-folding-follows-state ()
+  "Resolved threads start folded, unresolved ones expanded."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (cl-flet ((hidden-p (text) (invisible-p (save-excursion
+                                                      (goto-char (point-min))
+                                                      (search-forward text) (point))))
+                      (set-resolved (id resolved)
+                        (setf (alist-get 'isResolved (gethash id gandalf--thread-info))
+                              resolved)))
+              (should (hidden-p "Old remark"))
+              (should-not (hidden-p "Please use a constant"))
+              ;; Someone unresolves the folded thread and resolves the open one.
+              (set-resolved 102 nil)
+              (set-resolved 100 t)
+              (gandalf--render)
+              (should-not (hidden-p "Old remark"))
+              (should (hidden-p "Please use a constant"))
+              ;; A thread the user folded stays folded when unresolved.
+              (set-resolved 100 nil)
+              (goto-char (point-min))
+              (search-forward "Old remark")
+              (gandalf-toggle-section)
+              (set-resolved 102 nil)
+              (gandalf--render)
+              (should (hidden-p "Old remark"))
+              (should-not (hidden-p "Please use a constant"))))
+        (kill-buffer buf)))))
+
 (ert-deftest gandalf-test-resolve-thread ()
   (gandalf-test--with-fake-gh
     (let ((buf (gandalf-test--open-pr)))
