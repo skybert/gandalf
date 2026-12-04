@@ -62,6 +62,16 @@ Unit tests for `gandalf.el` lives in `gandalf_test.el` and are run with:
 $ make test
 ```
 
+# Author
+
+This code is purely vibe coded using Claude. I've only written the
+README.
+
+I 100% respect if you don't want to use it because it's vibed, I only
+put this out there because it solved the need I had in a much better
+way than the other approaches I tried in Emacs and I thought others
+might find it useful as well.
+
 # LICENSE
 
 Released under GPLv3.
