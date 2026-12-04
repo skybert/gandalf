@@ -639,6 +639,41 @@ Binary files a/logo.png and b/logo.png differ
               (should (string-match-p "Thanks!" (buffer-string))))
           (kill-buffer buf))))))
 
+;;;; Copying URIs
+
+(ert-deftest gandalf-test-copy-uri ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr))
+          (kill-ring nil))
+      (unwind-protect
+          (with-current-buffer buf
+            (cl-flet ((uri-at (text)
+                        (goto-char (point-min))
+                        (search-forward text)
+                        (gandalf-copy-uri)
+                        (current-kill 0)))
+              ;; Review comment.
+              (should (equal (uri-at "Please use a constant")
+                             "https://github.com/acme/widgets/pull/42#discussion_r100"))
+              ;; Conversation comment.
+              (should (equal (uri-at "Thanks!")
+                             "https://github.com/acme/widgets/pull/42#issuecomment-1"))
+              ;; Added line: the head branch, in the fork it comes from.
+              (should (equal (uri-at "+import (")
+                             "https://github.com/carol/fork/blob/fix-imports/src/main.go#L2"))
+              ;; Removed line: the base branch.
+              (should (equal (uri-at "-import \"fmt\"")
+                             "https://github.com/acme/widgets/blob/main/src/main.go#L2"))
+              ;; File heading.
+              (goto-char (point-min))
+              (search-forward "src/main.go")
+              (should (equal (gandalf-copy-uri)
+                             "https://github.com/carol/fork/blob/fix-imports/src/main.go"))
+              ;; Anywhere else: the pull request.
+              (goto-char (point-min))
+              (should (equal (gandalf-copy-uri) "https://github.com/acme/widgets/pull/42"))))
+        (kill-buffer buf)))))
+
 ;;;; Resolving threads
 
 (ert-deftest gandalf-test-thread-table ()

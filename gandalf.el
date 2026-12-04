@@ -47,6 +47,7 @@
 ;;   s   submit a review (comment, approve, request changes)
 ;;   A   apply the suggested change at point
 ;;   R   resolve the comment thread at point (or unresolve it)
+;;   w   copy the web URI of the thing at point (comment, line, PR)
 ;;   v   request reviewers, including agents such as @copilot
 ;;   V   run a local review agent (e.g. Claude Code) on the PR
 ;;   g   refresh
@@ -713,6 +714,7 @@ to include pull requests waiting for your review."
   "s" #'gandalf-list-set-search
   "f" #'gandalf-list-set-state
   "o" #'gandalf-list-browse
+  "w" #'gandalf-copy-uri
   "$" #'gandalf-show-log)
 
 (define-derived-mode gandalf-list-mode tabulated-list-mode "Gandalf-PRs"
@@ -918,6 +920,7 @@ viewerCanUnresolve and resolvedBy.")
   "V" #'gandalf-agent-review
   "k" #'gandalf-checkout
   "o" #'gandalf-browse
+  "w" #'gandalf-copy-uri
   "$" #'gandalf-show-log
   "?" #'gandalf-dispatch)
 
@@ -1427,20 +1430,23 @@ BODY-FN the rest."
        (lambda ()
          (dolist (r reviews)
            (let-alist r
-             (gandalf--insert-block
-              (format "review:%s:%s" .author.login .submittedAt)
-              (lambda ()
-                (insert "  " (propertize (or .author.login "ghost") 'face 'gandalf-comment-header)
-                        " " (propertize (gandalf--humanize .state) 'face (gandalf--review-face .state))
-                        " " (propertize (gandalf--ago .submittedAt) 'face 'gandalf-hint) "\n"))
-              (lambda ()
-                (unless (string-blank-p (or .body ""))
-                  (gandalf--insert-indented (gandalf--markdown .body) "    ")
-                  (insert "    ")
-                  (let ((author .author.login) (body .body))
-                    (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
-                                     "Reply, quoting this review"))
-                  (insert "\n"))))))))
+             (let ((start (point)))
+               (gandalf--insert-block
+                (format "review:%s:%s" .author.login .submittedAt)
+                (lambda ()
+                  (insert "  " (propertize (or .author.login "ghost") 'face 'gandalf-comment-header)
+                          " " (propertize (gandalf--humanize .state) 'face (gandalf--review-face .state))
+                          " " (propertize (gandalf--ago .submittedAt) 'face 'gandalf-hint) "\n"))
+                (lambda ()
+                  (unless (string-blank-p (or .body ""))
+                    (gandalf--insert-indented (gandalf--markdown .body) "    ")
+                    (insert "    ")
+                    (let ((author .author.login) (body .body))
+                      (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
+                                       "Reply, quoting this review"))
+                    (insert "\n"))))
+               (when .url
+                 (put-text-property start (point) 'gandalf-uri .url)))))))
       (insert "\n"))))
 
 (defun gandalf--insert-conversation (comments)
@@ -1451,18 +1457,21 @@ BODY-FN the rest."
    (lambda ()
      (dolist (c comments)
        (let-alist c
-         (gandalf--insert-block
-          (format "comment:%s:%s" .author.login .createdAt)
-          (lambda ()
-            (insert "  " (propertize (or .author.login "ghost") 'face 'gandalf-comment-header)
-                    " " (propertize (gandalf--ago .createdAt) 'face 'gandalf-hint) "\n"))
-          (lambda ()
-            (gandalf--insert-indented (gandalf--markdown .body) "    ")
-            (insert "    ")
-            (let ((author .author.login) (body .body))
-              (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
-                               "Reply, quoting this comment"))
-            (insert "\n")))))
+         (let ((start (point)))
+           (gandalf--insert-block
+            (format "comment:%s:%s" .author.login .createdAt)
+            (lambda ()
+              (insert "  " (propertize (or .author.login "ghost") 'face 'gandalf-comment-header)
+                      " " (propertize (gandalf--ago .createdAt) 'face 'gandalf-hint) "\n"))
+            (lambda ()
+              (gandalf--insert-indented (gandalf--markdown .body) "    ")
+              (insert "    ")
+              (let ((author .author.login) (body .body))
+                (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
+                                 "Reply, quoting this comment"))
+              (insert "\n")))
+           (when .url
+             (put-text-property start (point) 'gandalf-uri .url)))))
      (insert "  ")
      (gandalf--button "Add comment" #'gandalf-conversation-comment
                       "Add a comment to the conversation")
@@ -1785,6 +1794,55 @@ Signal a user error if `gandalf--dir' is not inside one."
   (interactive nil gandalf-pr-mode)
   (gandalf--ensure-loaded)
   (browse-url (alist-get 'url gandalf--pr)))
+
+(defun gandalf--web-base ()
+  "Return the web URL of the host serving the pull request, like https://github.com."
+  (let ((url (alist-get 'url gandalf--pr)))
+    (if (and url (string-match "\\`\\(https?://[^/]+\\)/" url))
+        (match-string 1 url)
+      (concat "https://" (or gandalf--host "github.com")))))
+
+(defun gandalf--blob-uri (path &optional side line)
+  "Return the web URI of PATH, at LINE of SIDE if given.
+The RIGHT side links to the head branch, in the head repository for
+pull requests from forks, and the LEFT side to the base branch."
+  (let-alist gandalf--pr
+    (let* ((left (equal side "LEFT"))
+           (repo (if (and (not left) .headRepositoryOwner.login .headRepository.name)
+                     (format "%s/%s" .headRepositoryOwner.login .headRepository.name)
+                   gandalf--repo))
+           (branch (if left .baseRefName .headRefName)))
+      (format "%s/%s/blob/%s/%s%s" (gandalf--web-base) repo
+              (gandalf--url-path branch) (gandalf--url-path path)
+              (if line (format "#L%d" line) "")))))
+
+(defun gandalf--uri-at (pos)
+  "Return the web URI of the thing at POS in a pull request buffer.
+That is a review comment, conversation comment or review, a diff
+line, a file, or else the pull request itself."
+  (let ((bol (save-excursion (goto-char pos) (line-beginning-position))))
+    (or (alist-get 'html_url (get-text-property pos 'gandalf-comment))
+        (alist-get 'html_url (get-text-property pos 'gandalf-thread))
+        (get-text-property pos 'gandalf-uri)
+        (when-let* ((l (gandalf--line-at bol)))
+          (gandalf--blob-uri (plist-get l :path) (plist-get l :side) (plist-get l :line)))
+        (when-let* ((path (get-text-property bol 'gandalf-path)))
+          (gandalf--blob-uri path))
+        (alist-get 'url gandalf--pr))))
+
+(defun gandalf-copy-uri ()
+  "Copy the web URI of the thing at point to the kill ring.
+On a comment, this is the link to the comment; on a diff line, the
+link to that line on the pull request's branch; elsewhere, the link
+to the pull request."
+  (interactive nil gandalf-pr-mode gandalf-list-mode)
+  (let ((uri (if (derived-mode-p 'gandalf-list-mode)
+                 (or (tabulated-list-get-id) (user-error "No pull request at point"))
+               (gandalf--ensure-loaded)
+               (gandalf--uri-at (point)))))
+    (kill-new uri)
+    (gandalf--message "Copied %s" uri)
+    uri))
 
 (defun gandalf--ensure-loaded ()
   "Signal a user error unless the pull request has been loaded."
@@ -2395,6 +2453,7 @@ The output is streamed into a buffer as it arrives."
    ["Pull request"
     ("g" "Refresh" gandalf-refresh)
     ("o" "Open in browser" gandalf-browse)
+    ("w" "Copy URI at point" gandalf-copy-uri)
     ("k" "Check out" gandalf-checkout)
     ("$" "Show log" gandalf-show-log)
     ("RET" "Visit file" gandalf-visit-file)]])

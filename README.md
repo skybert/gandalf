@@ -9,9 +9,12 @@ on. Each block and file can be collapsed and expandeded by hiting the
 `<tab>` key.
 
 Comments can be written at any block where you would in the web
-interface. Render a link to make a reply. This pops open a new buffer
-where the user can enter the comment, and is applied with `C-c C-c`
-and cancelled with `C-c C-k`.
+interface. This pops open a new buffer where the user can enter the
+comment, and is applied with `C-c C-c` and cancelled with `C-c C-k`.
+
+For comment threads, you can click the `[Reply]` link to write a
+comment and on code diff lines, you can comment on that specific line
+by running `M-x gandalf-comment`.
 
 Each reviewer comment, there is a link to resolve that comment
 (thread).
@@ -29,7 +32,7 @@ instance, all `gh` commands that it executes are printed here.
 Lists all PRs that the user has been assigned, or has created. Hitting
 `RET` on any of these opens the PR in a dedicated buffer using
 `gandalf-view-pr`. Hitting `g` updates the list.
-  
+
 ## gandalf-view-pr
 
 When invoked manually, prompts for a URI to a PR. Gandalf uses `gh` to
@@ -38,6 +41,14 @@ buffer. Hitting `g` updates the PR buffer.
 
 By default, all resolved threads are collapsed. All unresolved threads
 are fully expanded.
+
+## gandalf-copy-uri
+
+Will copy the URI to the thing at point. E.g. if invoked when point is
+on a comment, it will copy the public URI to the web interface where
+one can browse that comment. Same for code diffs, where
+`gandalf-copy-uri` would copy the link to that line of code for the
+correct branch.
 
 # Installation
 
