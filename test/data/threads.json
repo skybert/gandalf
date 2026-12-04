@@ -1,0 +1,3 @@
+[{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[
+ {"id":"PRRT_open","isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"resolvedBy":null,"comments":{"nodes":[{"databaseId":100}]}},
+ {"id":"PRRT_done","isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":true,"resolvedBy":{"login":"carol"},"comments":{"nodes":[{"databaseId":102}]}}]}}}}}]

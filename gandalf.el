@@ -1,0 +1,2390 @@
+;;; gandalf.el --- Review GitHub pull requests using gh  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Torstein Krause Johansen
+
+;; Author: Torstein Krause Johansen
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: tools, vc
+;; URL: https://github.com/skybert/gandalf
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Gandalf is an Emacs client for reviewing pull requests on GitHub.  It
+;; drives the `gh' command line tool in the background through
+;; asynchronous processes, so Emacs never blocks while talking to GitHub.
+;;
+;; Entry points:
+;;
+;;   M-x gandalf-list-prs   list pull requests you created or are assigned
+;;   M-x gandalf-view-pr    open a pull request by its URL
+;;   M-x gandalf-show-log   show the *gandalf* buffer with all output
+;;
+;; Everything is fetched through gh, so these work from any directory
+;; as long as `gh auth status' is happy.
+;;
+;; In a pull request buffer, press `?' for all commands.  The main ones:
+;;
+;;   c   comment on the diff line at point (or the active region),
+;;       or on the whole file when on a file heading
+;;   r   reply to the comment thread at point
+;;   C   add a conversation comment
+;;   s   submit a review (comment, approve, request changes)
+;;   A   apply the suggested change at point
+;;   R   resolve the comment thread at point (or unresolve it)
+;;   v   request reviewers, including agents such as @copilot
+;;   V   run a local review agent (e.g. Claude Code) on the PR
+;;   g   refresh
+;;
+;; Each review comment thread has [Resolve] / [Unresolve] links;
+;; resolved threads start folded.
+;;
+;; Clickable [Reply], [Add comment] and [Comment on file] links are
+;; rendered wherever GitHub's web interface lets you comment.  They, like
+;; the keys above, open a buffer where the comment is written; send it
+;; with C-c C-c or cancel with C-c C-k.
+;;
+;; Diff code is syntax highlighted with the major mode of each file.
+
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'diff-mode)
+(require 'tabulated-list)
+(require 'transient)
+(require 'text-property-search)
+(require 'thingatpt)
+(require 'url-util)
+(require 'shr)
+(require 'dom)
+
+;;;; Customization
+
+(defgroup gandalf nil
+  "Review GitHub pull requests."
+  :group 'tools
+  :prefix "gandalf-")
+
+(defcustom gandalf-gh-program "gh"
+  "The gh executable."
+  :type 'string)
+
+(defcustom gandalf-pr-limit 50
+  "Maximum number of pull requests to list."
+  :type 'integer)
+
+(defcustom gandalf-default-search ""
+  "Extra search terms always applied by `gandalf-list-prs'.
+For example \"org:acme\".  Empty means no extra filter."
+  :type 'string)
+
+(defcustom gandalf-show-line-numbers t
+  "Whether to show old and new line numbers next to diff lines."
+  :type 'boolean)
+
+(defcustom gandalf-syntax-highlighting t
+  "Whether to highlight diff code with the major mode of its file."
+  :type 'boolean)
+
+(defcustom gandalf-syntax-highlighting-max-lines 5000
+  "Files with more diff lines than this are not syntax highlighted."
+  :type 'integer)
+
+(defcustom gandalf-render-markdown t
+  "Whether to render the markdown of descriptions and comments.
+GitHub renders the markdown to HTML, which is displayed with `shr'.
+When nil, or when the HTML is not available, the raw text is shown."
+  :type 'boolean)
+
+(defcustom gandalf-markdown-width 100
+  "Maximum width of rendered descriptions and comments."
+  :type 'integer)
+
+(defcustom gandalf-apply-suggestion-method 'ask
+  "How `gandalf-apply-suggestion' applies a suggested change.
+`commit' commits it to the pull request branch on GitHub, `local'
+edits the file in your working tree, and `ask' asks every time."
+  :type '(choice (const :tag "Ask" ask)
+                 (const :tag "Commit to the PR branch" commit)
+                 (const :tag "Edit local working tree" local)))
+
+(defcustom gandalf-reviewer-candidates '("@copilot")
+  "Reviewers offered by `gandalf-request-review'.
+Users are given by login, teams as ORG/TEAM, and GitHub's Copilot
+code review agent as \"@copilot\"."
+  :type '(repeat string))
+
+(defcustom gandalf-agent-commands '(("Claude Code" . "claude -p"))
+  "Local review agents for `gandalf-agent-review'.
+Each entry is (NAME . SHELL-COMMAND).  The command receives the
+review prompt, the pull request description and its diff on standard
+input, and is run from the repository directory."
+  :type '(alist :key-type string :value-type string))
+
+(defcustom gandalf-agent-prompt
+  "You are reviewing a GitHub pull request.  Point out bugs, security
+problems and unclear code, referencing files and line numbers from the
+diff.  Be concise.  Here is the pull request:\n"
+  "Prompt sent to local review agents before the pull request."
+  :type 'string)
+
+(defcustom gandalf-compose-major-mode
+  (if (fboundp 'markdown-mode) 'markdown-mode 'text-mode)
+  "Major mode for buffers where comments and reviews are written."
+  :type 'function)
+
+;;;; Faces
+
+(defface gandalf-title '((t :inherit bold :height 1.2))
+  "Face for the pull request title.")
+(defface gandalf-heading '((t :inherit (bold font-lock-keyword-face)))
+  "Face for section headings.")
+(defface gandalf-label '((t :inherit font-lock-constant-face))
+  "Face for field labels in the pull request header.")
+(defface gandalf-file-header '((t :inherit diff-file-header))
+  "Face for file headers in the diff.")
+(defface gandalf-diff-hunk-header '((t :inherit diff-hunk-header))
+  "Face for hunk headers.")
+(defface gandalf-diff-added '((t :inherit diff-added))
+  "Face for added lines.")
+(defface gandalf-diff-removed '((t :inherit diff-removed))
+  "Face for removed lines.")
+(defface gandalf-diff-context '((t :inherit diff-context))
+  "Face for context lines.")
+(defface gandalf-comment-header '((t :inherit (bold font-lock-function-name-face)))
+  "Face for comment author lines.")
+(defface gandalf-comment-bar '((t :inherit font-lock-comment-face))
+  "Face for the bar in front of comments.")
+(defface gandalf-suggestion '((t :inherit diff-refine-added))
+  "Face for the replacement lines of a suggested change.")
+(defface gandalf-hint '((t :inherit shadow :slant italic))
+  "Face for hints and secondary information.")
+(defface gandalf-good '((t :inherit success))
+  "Face for approvals and passing checks.")
+(defface gandalf-bad '((t :inherit error))
+  "Face for requested changes and failing checks.")
+(defface gandalf-pending '((t :inherit warning))
+  "Face for pending reviews and checks.")
+(defface gandalf-button '((t :inherit (link shadow) :underline t))
+  "Face for reply and comment links.")
+
+;;;; Buffer state
+
+(defvar-local gandalf--dir nil
+  "Local directory used for working tree operations and to run gh in.")
+(defvar-local gandalf--host nil
+  "GitHub host of the buffer's pull request, or nil for gh's default.")
+(defvar-local gandalf--repo nil
+  "OWNER/REPO of the buffer's pull request.")
+(defvar-local gandalf--generation 0
+  "Incremented on each refresh so stale responses can be ignored.")
+
+;;;; Log
+
+(defconst gandalf-log-buffer "*gandalf*"
+  "Name of the buffer all gandalf output is written to.")
+
+(define-derived-mode gandalf-log-mode special-mode "Gandalf-Log"
+  "Major mode for the gandalf log buffer."
+  (setq-local truncate-lines nil))
+
+(defun gandalf--log (fmt &rest args)
+  "Append a line built from FMT and ARGS to the `gandalf-log-buffer'."
+  (let ((text (apply #'format fmt args))
+        (buf (get-buffer-create gandalf-log-buffer)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'gandalf-log-mode)
+        (gandalf-log-mode))
+      (let* ((inhibit-read-only t)
+             (end (point-max))
+             (followers (cl-remove-if-not (lambda (w) (= (window-point w) end))
+                                          (get-buffer-window-list buf nil t))))
+        (save-excursion
+          (goto-char end)
+          (insert (propertize (format-time-string "%H:%M:%S ") 'face 'gandalf-hint)
+                  text
+                  (if (string-suffix-p "\n" text) "" "\n")))
+        (dolist (w followers)
+          (set-window-point w (point-max)))))
+    text))
+
+(defun gandalf--message (fmt &rest args)
+  "Log a message built from FMT and ARGS and show it in the echo area."
+  (message "%s" (apply #'gandalf--log fmt args)))
+
+(defun gandalf--error (fmt &rest args)
+  "Log and report an error message built from FMT and ARGS without signaling."
+  (let ((text (apply #'format fmt args)))
+    (gandalf--log "error: %s" text)
+    (message "%s" (propertize (concat "gandalf: " text) 'face 'error))))
+
+;;;###autoload
+(defun gandalf-show-log ()
+  "Show the buffer gandalf writes all its output to."
+  (interactive)
+  (let ((buf (get-buffer-create gandalf-log-buffer)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'gandalf-log-mode) (gandalf-log-mode)))
+    (display-buffer buf)))
+
+;;;; Running gh asynchronously
+
+(defun gandalf--shell-quote (arg)
+  "Quote ARG for a shell only if it needs it, keeping logs readable."
+  (if (string-match-p "\\`[[:alnum:]_@%+=:,./{}?-]+\\'" arg)
+      arg
+    (shell-quote-argument arg)))
+
+(defmacro gandalf--with-live-buffer (buffer &rest body)
+  "Run BODY in BUFFER if it is still live."
+  (declare (indent 1) (debug t))
+  (let ((b (make-symbol "buffer")))
+    `(let ((,b ,buffer))
+       (when (buffer-live-p ,b)
+         (with-current-buffer ,b ,@body)))))
+
+(defun gandalf--parse-json (string)
+  "Parse STRING as JSON into alists and lists.  Blank input gives nil."
+  (if (string-blank-p string)
+      nil
+    (json-parse-string string :object-type 'alist :array-type 'list
+                       :null-object nil :false-object nil)))
+
+(defun gandalf--json-encode (alist)
+  "Encode ALIST as a JSON object, leaving out keys whose value is nil."
+  (json-serialize (cl-remove-if-not #'cdr alist)))
+
+(defun gandalf--gh-env (host repo)
+  "Return the environment entries that point gh at HOST and REPO."
+  (append (and host (list (concat "GH_HOST=" host)))
+          (and repo (list (concat "GH_REPO=" (if host (concat host "/" repo) repo))))))
+
+(cl-defun gandalf--gh (args &key input callback errback json
+                            (dir (or gandalf--dir default-directory))
+                            (host gandalf--host)
+                            (repo gandalf--repo))
+  "Run gh with ARGS asynchronously and return the process.
+INPUT, if non-nil, is written to its standard input.  On success,
+CALLBACK is called with the output, parsed as JSON when JSON is
+non-nil.  On failure ERRBACK, or `gandalf--error' if nil, is called
+with an error message.  DIR is the working directory.  HOST and
+REPO (OWNER/REPO) tell gh which repository to use, so it never has
+to infer one from a local git checkout.
+
+The command, its exit status and anything it prints on standard
+error are written to the `gandalf-log-buffer'."
+  (let* ((default-directory (file-name-as-directory
+                             (if (file-directory-p dir) (expand-file-name dir) "~/")))
+         (env (gandalf--gh-env host repo))
+         (process-environment
+          (append env
+                  '("GH_PROMPT_DISABLED=1" "GH_PAGER=cat" "NO_COLOR=1"
+                    "GH_NO_UPDATE_NOTIFIER=1")
+                  process-environment))
+         (command (cons gandalf-gh-program args))
+         (start (float-time))
+         (out (generate-new-buffer " *gandalf-gh*" t))
+         (err (generate-new-buffer " *gandalf-gh-stderr*" t))
+         (errback (or errback (lambda (msg) (gandalf--error "%s" msg))))
+         (proc
+          (make-process
+           :name "gandalf-gh"
+           :buffer out
+           :stderr err
+           :command command
+           :connection-type 'pipe
+           :coding 'utf-8-unix
+           :noquery t
+           :sentinel
+           (lambda (p _event)
+             (unless (process-live-p p)
+               ;; The sentinel can run before all output has been read.
+               (while (accept-process-output p 0 nil t))
+               (let ((ep (get-buffer-process err)))
+                 (when (process-live-p ep)
+                   (accept-process-output ep 0.1 nil t)))
+               (let ((ok (and (eq (process-status p) 'exit)
+                              (zerop (process-exit-status p))))
+                     (stdout (with-current-buffer out (buffer-string)))
+                     (stderr (with-current-buffer err
+                               (string-trim (buffer-string)))))
+                 (kill-buffer out)
+                 (kill-buffer err)
+                 (gandalf--log "%s %s (%.1fs)%s"
+                               (if ok "ok" (format "exit %s:" (process-exit-status p)))
+                               (string-join (seq-take args (if (equal (car args) "api") 4 3)) " ")
+                               (- (float-time) start)
+                               (if (string-empty-p stderr) "" (concat "\n" stderr)))
+                 (condition-case-unless-debug e
+                     (cond
+                      ((not ok)
+                       (funcall errback
+                                (if (string-empty-p stderr)
+                                    (format "gh %s failed (%s)"
+                                            (car args) (process-exit-status p))
+                                  stderr)))
+                      (callback
+                       (funcall callback
+                                (if json (gandalf--parse-json stdout) stdout))))
+                   (error (funcall errback (error-message-string e))))))))))
+    (gandalf--log "$ %s%s%s"
+                  (if env (concat (string-join env " ") " ") "")
+                  (mapconcat #'gandalf--shell-quote command " ")
+                  (if input (format " < (%d chars)" (length input)) ""))
+    (set-process-sentinel (get-buffer-process err) #'ignore)
+    (when input
+      (process-send-string proc input))
+    (process-send-eof proc)
+    proc))
+
+(cl-defun gandalf--api (method path &rest keys &key body paginate accept
+                               (host gandalf--host) &allow-other-keys)
+  "Call the GitHub REST API with METHOD on PATH via `gh api'.
+BODY is an alist sent as JSON.  PAGINATE fetches all pages of a list
+endpoint and concatenates them.  ACCEPT is the media type to ask
+for.  HOST is the GitHub host.  Other KEYS are as for `gandalf--gh'."
+  (let ((args (list "api" "-X" method path))
+        (callback (plist-get keys :callback)))
+    (when accept
+      (setq args (append args (list "-H" (concat "Accept: " accept)))))
+    (when paginate
+      (setq args (append args '("--paginate" "--slurp"))))
+    (when body
+      (setq args (append args '("--input" "-"))))
+    (when host
+      (setq args (append args (list "--hostname" host))))
+    (cl-remf keys :body)
+    (cl-remf keys :paginate)
+    (cl-remf keys :accept)
+    (cl-remf keys :callback)
+    (apply #'gandalf--gh args
+           :json t
+           :input (and body (gandalf--json-encode body))
+           :callback (lambda (res)
+                       (when callback
+                         (funcall callback (if paginate (apply #'append res) res))))
+           keys)))
+
+(defconst gandalf--threads-query
+  "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved viewerCanResolve viewerCanUnresolve
+          resolvedBy { login }
+          comments(first: 1) { nodes { databaseId } }
+        }
+      }
+    }
+  }
+}"
+  "GraphQL query for the review threads of a pull request.")
+
+(cl-defun gandalf--graphql (query variables &rest keys &key paginate callback
+                                  (host gandalf--host) &allow-other-keys)
+  "Run the GraphQL QUERY with VARIABLES, an alist, via `gh api graphql'.
+With PAGINATE, fetch every page; the query must take $endCursor and
+select pageInfo.  CALLBACK gets the parsed result, a list of pages
+when PAGINATE.  HOST is the GitHub host.  Other KEYS are as for
+`gandalf--gh'."
+  (let ((args (list "api" "graphql")))
+    (when paginate
+      (setq args (append args '("--paginate" "--slurp"))))
+    (pcase-dolist (`(,k . ,v) variables)
+      (setq args (append args (list (if (stringp v) "-f" "-F")
+                                    (format "%s=%s" k v)))))
+    (setq args (append args (list "-f" (concat "query=" query))))
+    (when host
+      (setq args (append args (list "--hostname" host))))
+    (cl-remf keys :paginate)
+    (cl-remf keys :callback)
+    (cl-remf keys :host)
+    (apply #'gandalf--gh args :json t :host host
+           :callback (lambda (res)
+                       (when callback
+                         (funcall callback (if paginate res (list res)))))
+           keys)))
+
+(defun gandalf--thread-table (pages)
+  "Return a table of review threads in the GraphQL result PAGES.
+It maps the database id of each thread's first comment to the thread."
+  (let ((table (make-hash-table :test 'eql)))
+    (dolist (page pages)
+      (let-alist page
+        (when .errors
+          (error "%s" (mapconcat (lambda (e) (alist-get 'message e)) .errors "; ")))
+        (dolist (th .data.repository.pullRequest.reviewThreads.nodes)
+          (let ((first (car (let-alist th .comments.nodes))))
+            (when-let* ((id (alist-get 'databaseId first)))
+              (puthash id th table))))))
+    table))
+
+;;;; Small helpers
+
+(defun gandalf--parse-pr-url (string)
+  "Parse STRING as a pull request reference.
+Accepts URLs such as https://HOST/OWNER/REPO/pull/N (with or without
+a trailing /files and the like), and the short form OWNER/REPO#N.
+Return (HOST OWNER/REPO NUMBER), with HOST nil for the short form,
+or nil if STRING is not a pull request reference."
+  (let ((s (string-trim (or string ""))))
+    (cond
+     ((string-match "\\`https?://\\([^/]+\\)/\\([^/]+/[^/]+\\)/pulls?/\\([0-9]+\\)\\(?:[/?#].*\\)?\\'" s)
+      (list (match-string 1 s) (match-string 2 s) (string-to-number (match-string 3 s))))
+     ((string-match "\\`\\([^/ \t]+/[^/# \t]+\\)#\\([0-9]+\\)\\'" s)
+      (list nil (match-string 1 s) (string-to-number (match-string 2 s)))))))
+
+(defun gandalf--pr-url-default ()
+  "Return a pull request URL near point or in the kill ring, or nil."
+  (cl-find-if #'gandalf--parse-pr-url
+              (delq nil (list (and (derived-mode-p 'gandalf-list-mode)
+                                   (tabulated-list-get-id))
+                              (thing-at-point 'url t)
+                              (car kill-ring)))))
+
+(defun gandalf--read-pr-url ()
+  "Read a pull request URL from the minibuffer."
+  (let* ((default (gandalf--pr-url-default))
+         (url (read-string (format-prompt "Pull request URL" default) nil nil default)))
+    (unless (gandalf--parse-pr-url url)
+      (user-error "Not a pull request URL: %s" url))
+    url))
+
+(defun gandalf--ago (timestamp)
+  "Return TIMESTAMP (ISO 8601) as a short relative time."
+  (if (not (stringp timestamp))
+      ""
+    (let ((secs (condition-case nil
+                    (float-time (time-subtract nil (date-to-time timestamp)))
+                  (error nil))))
+      (cond ((null secs) timestamp)
+            ((< secs 60) "just now")
+            ((< secs 3600) (format "%dm ago" (/ secs 60)))
+            ((< secs 86400) (format "%dh ago" (/ secs 3600)))
+            ((< secs (* 86400 30)) (format "%dd ago" (/ secs 86400)))
+            ((< secs (* 86400 365)) (format "%dmo ago" (/ secs (* 86400 30))))
+            (t (format "%dy ago" (/ secs (* 86400 365))))))))
+
+(defun gandalf--normalize (text)
+  "Return TEXT with CRLF line endings turned into LF, or \"\" if nil."
+  (string-replace "\r\n" "\n" (or text "")))
+
+(defun gandalf--review-face (decision)
+  "Return the face for review DECISION or state."
+  (pcase decision
+    ("APPROVED" 'gandalf-good)
+    ("CHANGES_REQUESTED" 'gandalf-bad)
+    ((or "REVIEW_REQUIRED" "PENDING") 'gandalf-pending)
+    (_ 'default)))
+
+(defun gandalf--humanize (s)
+  "Turn an enum string S such as CHANGES_REQUESTED into readable text."
+  (if (or (null s) (string-empty-p s))
+      ""
+    (downcase (string-replace "_" " " s))))
+
+;;;; Diff parsing
+
+(cl-defstruct (gandalf--file (:constructor gandalf--file-create))
+  "A file in a pull request diff."
+  old new (status "modified") binary lines)
+
+(defun gandalf--file-path (file)
+  "Return the path review comments on FILE are attached to."
+  (if (equal (gandalf--file-status file) "deleted")
+      (gandalf--file-old file)
+    (gandalf--file-new file)))
+
+(defun gandalf--strip-diff-path (p)
+  "Strip the a/ or b/ prefix and any timestamp from diff path P."
+  (setq p (car (split-string p "\t")))
+  (cond ((equal p "/dev/null") nil)
+        ((string-match "\\`[ab]/" p) (substring p 2))
+        (t p)))
+
+(defun gandalf--parse-hunk-header (line)
+  "Return (OLD-START . NEW-START) parsed from hunk header LINE, or nil."
+  (when (string-match "\\`@@+ -\\([0-9]+\\)\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)" line)
+    (cons (string-to-number (match-string 1 line))
+          (string-to-number (match-string 2 line)))))
+
+(defun gandalf--parse-diff (text)
+  "Parse the multi-file git diff TEXT into a list of `gandalf--file'.
+Each file's lines are lists (KIND TEXT OLD-LINE NEW-LINE) where KIND
+is one of `hunk', `add', `del', `context' or `meta'."
+  (let ((lines (split-string (gandalf--normalize text) "\n"))
+        files cur acc (old 0) (new 0) in-hunk)
+    (when (equal (car (last lines)) "")
+      (setq lines (butlast lines)))
+    (cl-flet ((flush ()
+                (when cur
+                  (setf (gandalf--file-lines cur) (nreverse acc))
+                  (push cur files)
+                  (setq cur nil acc nil))))
+      (dolist (l lines)
+        (cond
+         ((string-prefix-p "diff --git " l)
+          (flush)
+          (let ((rest (substring l 11)) o n)
+            (if (string-match "\\`a/\\(.*\\) b/\\(.*\\)\\'" rest)
+                (setq o (match-string 1 rest) n (match-string 2 rest))
+              (setq o rest n rest))
+            (setq cur (gandalf--file-create :old o :new n)
+                  in-hunk nil)))
+         ((null cur))
+         ((and (not in-hunk) (string-prefix-p "new file mode" l))
+          (setf (gandalf--file-status cur) "added"))
+         ((and (not in-hunk) (string-prefix-p "deleted file mode" l))
+          (setf (gandalf--file-status cur) "deleted"))
+         ((and (not in-hunk) (string-prefix-p "rename from " l))
+          (setf (gandalf--file-status cur) "renamed"
+                (gandalf--file-old cur) (substring l 12)))
+         ((and (not in-hunk) (string-prefix-p "rename to " l))
+          (setf (gandalf--file-status cur) "renamed"
+                (gandalf--file-new cur) (substring l 10)))
+         ((and (not in-hunk) (or (string-prefix-p "Binary files " l)
+                                 (string-prefix-p "GIT binary patch" l)))
+          (setf (gandalf--file-binary cur) t))
+         ((and (not in-hunk) (string-prefix-p "--- " l))
+          (when-let* ((p (gandalf--strip-diff-path (substring l 4))))
+            (setf (gandalf--file-old cur) p)))
+         ((and (not in-hunk) (string-prefix-p "+++ " l))
+          (when-let* ((p (gandalf--strip-diff-path (substring l 4))))
+            (setf (gandalf--file-new cur) p)))
+         ((string-prefix-p "@@" l)
+          (when-let* ((start (gandalf--parse-hunk-header l)))
+            (setq old (car start) new (cdr start) in-hunk t)
+            (push (list 'hunk l nil nil) acc)))
+         ((not in-hunk))
+         ((string-prefix-p "+" l)
+          (push (list 'add (substring l 1) nil new) acc)
+          (cl-incf new))
+         ((string-prefix-p "-" l)
+          (push (list 'del (substring l 1) old nil) acc)
+          (cl-incf old))
+         ((string-prefix-p "\\" l)
+          (push (list 'meta l nil nil) acc))
+         (t
+          (push (list 'context (if (string-empty-p l) "" (substring l 1)) old new)
+                acc)
+          (cl-incf old)
+          (cl-incf new))))
+      (flush))
+    (nreverse files)))
+
+;;;; Comments and suggestions
+
+(defun gandalf--threads (comments)
+  "Group review COMMENTS into threads.
+Return a list of threads, each a list of comments with the root
+first, in the order the roots appear in COMMENTS."
+  (let ((by-root (make-hash-table :test 'eql))
+        (ids (make-hash-table :test 'eql))
+        roots)
+    (dolist (c comments)
+      (puthash (alist-get 'id c) t ids))
+    (dolist (c comments)
+      (let ((parent (alist-get 'in_reply_to_id c)))
+        (if (and parent (gethash parent ids))
+            (push c (gethash parent by-root))
+          (push c roots))))
+    (mapcar (lambda (root)
+              (cons root (nreverse (gethash (alist-get 'id root) by-root))))
+            (nreverse roots))))
+
+(defconst gandalf--fence-regexp
+  "\\`[ \t]*\\(`\\{3,\\}\\|~\\{3,\\}\\)[ \t]*suggestion[ \t]*\\'"
+  "Regexp matching the opening fence of a suggested change.")
+
+(defun gandalf--suggestions (body)
+  "Return the suggested changes in comment BODY.
+Each is a list of replacement lines; an empty list means the
+commented lines should be deleted."
+  (let ((lines (split-string (gandalf--normalize body) "\n"))
+        result)
+    (while lines
+      (let ((l (pop lines)))
+        (when (string-match gandalf--fence-regexp l)
+          (let* ((fence (match-string 1 l))
+                 (char (substring fence 0 1))
+                 (close (concat "\\`[ \t]*" (regexp-quote char)
+                                (format "\\{%d,\\}" (length fence)) "[ \t]*\\'"))
+                 block closed)
+            (while (and lines (not closed))
+              (let ((b (pop lines)))
+                (if (string-match close b)
+                    (setq closed t)
+                  (push b block))))
+            (when closed
+              (push (nreverse block) result))))))
+    (nreverse result)))
+
+(defun gandalf--hunk-target-lines (hunk n)
+  "Return the last N lines of HUNK that exist in the new file.
+HUNK is a comment's diff_hunk, which ends at the commented line."
+  (let ((lines (cl-remove-if
+                (lambda (l) (or (string-prefix-p "@@" l)
+                                (string-prefix-p "-" l)
+                                (string-prefix-p "\\" l)))
+                (split-string (gandalf--normalize hunk) "\n"))))
+    (when (equal (car (last lines)) "")
+      (setq lines (butlast lines)))
+    (mapcar (lambda (l) (if (string-empty-p l) "" (substring l 1)))
+            (last lines n))))
+
+(defun gandalf--find-lines (lines target hint)
+  "Return the 0-based index in LINES where TARGET occurs.
+When TARGET occurs several times, prefer the occurrence closest to
+the 1-based line HINT.  Trailing carriage returns are ignored.
+Return nil if TARGET does not occur."
+  (let* ((strip (lambda (s) (string-remove-suffix "\r" s)))
+         (vec (vconcat (mapcar strip lines)))
+         (target (mapcar strip target))
+         (n (length target))
+         best)
+    (when (> n 0)
+      (dotimes (i (1+ (- (length vec) n)))
+        (when (cl-loop for tl in target
+                       for j from i
+                       always (equal tl (aref vec j)))
+          (when (or (null best)
+                    (< (abs (- (1+ i) hint)) (abs (- (1+ best) hint))))
+            (setq best i)))))
+    best))
+
+(defun gandalf--replace-lines (content target hint replacement)
+  "Replace TARGET lines in string CONTENT with REPLACEMENT lines.
+HINT is the line where TARGET is expected.  Line endings and the
+final newline are preserved.  Return the new content, or nil if
+TARGET is not found."
+  (let* ((crlf (string-search "\r\n" content))
+         (trailing (string-suffix-p "\n" content))
+         (body (if trailing (substring content 0 -1) content))
+         (lines (and (or trailing (not (string-empty-p body)))
+                     (split-string body "\n")))
+         (i (gandalf--find-lines lines target hint)))
+    (when i
+      (let ((out (append (seq-take lines i)
+                         (mapcar (lambda (l) (if crlf (concat l "\r") l))
+                                 replacement)
+                         (seq-drop lines (+ i (length target))))))
+        (if (null out)
+            ""
+          (concat (string-join out "\n") (if trailing "\n" "")))))))
+
+;;;; Pull request list
+
+(defcustom gandalf-list-queries
+  '(("created" . "--author=@me")
+    ("assigned" . "--assignee=@me"))
+  "Searches combined by `gandalf-list-prs'.
+Each entry is (ROLE . FLAG) where FLAG is a `gh search prs' option.
+ROLE is shown in the list.  Add (\"review\" . \"--review-requested=@me\")
+to include pull requests waiting for your review."
+  :type '(alist :key-type string :value-type string))
+
+(defvar-local gandalf--search nil
+  "Extra search terms of the pull request list.")
+(defvar-local gandalf--state "open"
+  "State filter of the pull request list.")
+
+(defvar-keymap gandalf-list-mode-map
+  :doc "Keymap for `gandalf-list-mode'."
+  "RET" #'gandalf-list-view-pr
+  "s" #'gandalf-list-set-search
+  "f" #'gandalf-list-set-state
+  "o" #'gandalf-list-browse
+  "$" #'gandalf-show-log)
+
+(define-derived-mode gandalf-list-mode tabulated-list-mode "Gandalf-PRs"
+  "Major mode listing GitHub pull requests.
+
+\\{gandalf-list-mode-map}"
+  (setq tabulated-list-format
+        [("Repository" 28 t)
+         ("#" 6 gandalf--list-sort-number :right-align t)
+         ("Title" 55 t)
+         ("Author" 16 t)
+         ("Role" 16 t)
+         ("Updated" 10 gandalf--list-sort-updated)])
+  (setq tabulated-list-padding 1)
+  (setq tabulated-list-sort-key '("Updated" . nil))
+  (setq-local revert-buffer-function (lambda (&rest _) (gandalf-list-refresh)))
+  (tabulated-list-init-header))
+
+(defun gandalf--list-sort-number (a b)
+  "Sort list entries A and B by pull request number."
+  (< (get-text-property 0 'gandalf-number (aref (cadr a) 1))
+     (get-text-property 0 'gandalf-number (aref (cadr b) 1))))
+
+(defun gandalf--list-sort-updated (a b)
+  "Sort list entries A and B with the most recently updated first."
+  (string> (or (get-text-property 0 'gandalf-updated (aref (cadr a) 5)) "")
+           (or (get-text-property 0 'gandalf-updated (aref (cadr b) 5)) "")))
+
+;;;###autoload
+(defun gandalf-list-prs ()
+  "List the pull requests you have created or been assigned.
+They are found with `gh search prs' across every repository on
+your GitHub host, so this works from any directory.  See
+`gandalf-list-queries' for what is included."
+  (interactive)
+  (let ((dir default-directory)
+        (buf (get-buffer-create "*gandalf: pull requests*")))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'gandalf-list-mode)
+        (gandalf-list-mode)
+        (setq gandalf--search gandalf-default-search))
+      (setq gandalf--dir dir)
+      (gandalf-list-refresh))
+    (pop-to-buffer-same-window buf)))
+
+(defun gandalf--list-state-args ()
+  "Return `gh search prs' arguments for the list's state filter."
+  (pcase gandalf--state
+    ("open" '("--state=open"))
+    ("closed" '("--state=closed" "--merged=false"))
+    ("merged" '("--merged"))
+    (_ nil)))
+
+(defun gandalf-list-refresh ()
+  "Fetch the pull request list again."
+  (interactive nil gandalf-list-mode)
+  (let* ((buf (current-buffer))
+         (gen (cl-incf gandalf--generation))
+         (pending (length gandalf-list-queries))
+         (by-url (make-hash-table :test 'equal))
+         order
+         failed)
+    (setq mode-line-process " loading…")
+    (force-mode-line-update)
+    (pcase-dolist (`(,role . ,flag) gandalf-list-queries)
+      (gandalf--gh
+       (append (list "search" "prs" flag
+                     "--limit" (number-to-string gandalf-pr-limit)
+                     "--json" "number,title,repository,author,isDraft,state,updatedAt,url")
+               (gandalf--list-state-args)
+               (unless (string-blank-p (or gandalf--search ""))
+                 (split-string-shell-command gandalf--search)))
+       :json t
+       :callback
+       (lambda (prs)
+         (gandalf--with-live-buffer buf
+           (when (and (= gen gandalf--generation) (not failed))
+             (dolist (pr prs)
+               (let* ((url (alist-get 'url pr))
+                      (seen (gethash url by-url)))
+                 (if seen
+                     (setcdr seen (append (cdr seen) (list role)))
+                   (push url order)
+                   (puthash url (list pr role) by-url))))
+             (when (zerop (cl-decf pending))
+               (setq tabulated-list-entries
+                     (mapcar (lambda (url)
+                               (let ((e (gethash url by-url)))
+                                 (gandalf--list-entry
+                                  (car e)
+                                  ;; Searches finish in any order; show
+                                  ;; roles in the configured order.
+                                  (cl-remove-if-not
+                                   (lambda (r) (member r (cdr e)))
+                                   (mapcar #'car gandalf-list-queries)))))
+                             (nreverse order)))
+               (setq mode-line-process (gandalf--list-status))
+               (tabulated-list-print t)
+               (gandalf--message "%d %s pull requests"
+                                 (length tabulated-list-entries) gandalf--state)))))
+       :errback
+       (lambda (msg)
+         (gandalf--with-live-buffer buf
+           (when (and (= gen gandalf--generation) (not failed))
+             (setq failed t
+                   mode-line-process " error")
+             (force-mode-line-update)
+             (gandalf--error "%s" msg))))))))
+
+(defun gandalf--list-status ()
+  "Return the mode line status of the pull request list."
+  (format " [%s%s]" gandalf--state
+          (if (string-blank-p (or gandalf--search ""))
+              "" (concat " " gandalf--search))))
+
+(defun gandalf--list-entry (pr roles)
+  "Return a `tabulated-list-entries' entry for PR found by ROLES."
+  (let-alist pr
+    (list .url
+          (vector (or .repository.nameWithOwner "")
+                  (propertize (number-to-string .number) 'face 'gandalf-label
+                              'gandalf-number .number)
+                  (propertize (concat (if .isDraft "[draft] " "") .title)
+                              'face (if .isDraft 'gandalf-hint 'default))
+                  (or .author.login "")
+                  (string-join roles ", ")
+                  (propertize (gandalf--ago .updatedAt) 'face 'gandalf-hint
+                              'gandalf-updated .updatedAt)))))
+
+(defun gandalf-list-set-search (query)
+  "Narrow the pull request list with extra GitHub search terms QUERY.
+For example \"repo:OWNER/REPO\" or \"label:bug\"."
+  (interactive (list (read-string "Extra search terms (e.g. repo:owner/name): "
+                                  gandalf--search))
+               gandalf-list-mode)
+  (setq gandalf--search query)
+  (gandalf-list-refresh))
+
+(defun gandalf-list-set-state (state)
+  "Show pull requests in STATE."
+  (interactive (list (completing-read "State: " '("open" "closed" "merged" "all")
+                                      nil t nil nil gandalf--state))
+               gandalf-list-mode)
+  (setq gandalf--state state)
+  (gandalf-list-refresh))
+
+(defun gandalf-list-view-pr ()
+  "Open the pull request at point."
+  (interactive nil gandalf-list-mode)
+  (gandalf-view-pr (or (tabulated-list-get-id) (user-error "No pull request at point"))
+                   gandalf--dir))
+
+(defun gandalf-list-browse ()
+  "Open the pull request at point in a web browser."
+  (interactive nil gandalf-list-mode)
+  (browse-url (or (tabulated-list-get-id) (user-error "No pull request at point"))))
+
+;;;; Pull request buffer
+
+(defvar-local gandalf--number nil "Number of the pull request shown.")
+(defvar-local gandalf--pr nil "Pull request details from `gh pr view'.")
+(defvar-local gandalf--files nil "Parsed diff, a list of `gandalf--file'.")
+(defvar-local gandalf--raw-diff nil "The pull request diff as text.")
+(defvar-local gandalf--comments nil "Review comments from the REST API.")
+(defvar-local gandalf--folded nil "Keys of folded sections.")
+(defvar-local gandalf--unfolded nil
+  "Keys of sections the user unfolded that would start folded.")
+(defvar-local gandalf--thread-info nil
+  "Hash table mapping the id of a thread's first comment to its GraphQL data.
+The data has the keys id, isResolved, viewerCanResolve,
+viewerCanUnresolve and resolvedBy.")
+(defvar-local gandalf--html nil
+  "Hash table mapping markdown bodies to the HTML GitHub rendered them as.")
+
+(defconst gandalf--full-media-type "application/vnd.github.full+json"
+  "Media type making the REST API include rendered `body_html'.")
+
+(defconst gandalf--pr-fields
+  (concat "number,title,body,author,state,isDraft,url,headRefName,headRefOid,"
+          "baseRefName,reviewDecision,mergeable,additions,deletions,changedFiles,"
+          "reviewRequests,reviews,comments,labels,statusCheckRollup,createdAt,"
+          "updatedAt,headRepository,headRepositoryOwner")
+  "Fields requested from `gh pr view'.")
+
+(defvar-keymap gandalf-pr-mode-map
+  :doc "Keymap for `gandalf-pr-mode'."
+  "TAB" #'gandalf-toggle-section
+  "n" #'gandalf-next-file
+  "p" #'gandalf-previous-file
+  "M-n" #'gandalf-next-thread
+  "M-p" #'gandalf-previous-thread
+  "RET" #'gandalf-visit-file
+  "c" #'gandalf-comment
+  "r" #'gandalf-reply
+  "C" #'gandalf-conversation-comment
+  "s" #'gandalf-submit-review
+  "A" #'gandalf-apply-suggestion
+  "R" #'gandalf-toggle-resolved
+  "v" #'gandalf-request-review
+  "V" #'gandalf-agent-review
+  "k" #'gandalf-checkout
+  "o" #'gandalf-browse
+  "$" #'gandalf-show-log
+  "?" #'gandalf-dispatch)
+
+(define-derived-mode gandalf-pr-mode special-mode "Gandalf-PR"
+  "Major mode for reviewing a GitHub pull request.
+
+\\{gandalf-pr-mode-map}"
+  (setq-local revert-buffer-function (lambda (&rest _) (gandalf-refresh)))
+  (setq-local truncate-lines t)
+  (add-to-invisibility-spec '(gandalf-fold . t)))
+
+;;;###autoload
+(defun gandalf-view-pr (url &optional dir)
+  "Show the pull request at URL for review.
+URL is like https://github.com/OWNER/REPO/pull/123; OWNER/REPO#123
+also works and uses gh's default host.  The data is fetched with
+gh, so no local checkout is needed.  DIR, defaulting to
+`default-directory', is where a local checkout is looked for when
+applying suggestions locally or visiting files."
+  (interactive (list (gandalf--read-pr-url)))
+  (pcase-let* ((`(,host ,repo ,number)
+                (or (gandalf--parse-pr-url url)
+                    (user-error "Not a pull request URL: %s" url)))
+               (dir (or dir default-directory))
+               (buf (get-buffer-create (format "*gandalf: %s#%d*" repo number))))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'gandalf-pr-mode)
+        (gandalf-pr-mode))
+      (setq gandalf--dir dir
+            gandalf--host host
+            gandalf--repo repo
+            gandalf--number number)
+      (gandalf-refresh))
+    (pop-to-buffer-same-window buf)))
+
+(defun gandalf-refresh ()
+  "Fetch the pull request again and redisplay it.
+The pull request, its diff and its review comments are required.
+The rendered HTML of the description, reviews and conversation is
+fetched alongside; if that fails the raw markdown is shown."
+  (interactive nil gandalf-pr-mode)
+  (let* ((buf (current-buffer))
+         (gen (cl-incf gandalf--generation))
+         (n (number-to-string gandalf--number))
+         (base (format "repos/%s" gandalf--repo))
+         (html (and gandalf-render-markdown t))
+         (results (make-vector 7 nil))
+         (pending (if html 7 4))
+         failed)
+    (setq mode-line-process " loading…")
+    (force-mode-line-update)
+    (when (= (buffer-size) 0)
+      (let ((inhibit-read-only t))
+        (insert (propertize "Loading…" 'face 'gandalf-hint))))
+    (cl-flet* ((done (i value)
+                 (gandalf--with-live-buffer buf
+                   (when (and (= gen gandalf--generation) (not failed))
+                     (aset results i value)
+                     (when (zerop (cl-decf pending))
+                       (setq gandalf--pr (aref results 0)
+                             gandalf--raw-diff (aref results 1)
+                             gandalf--files (gandalf--parse-diff (aref results 1))
+                             gandalf--comments (aref results 2)
+                             gandalf--html (gandalf--html-table
+                                            (cons (aref results 3)
+                                                  (append (aref results 4) (aref results 5))))
+                             gandalf--thread-info (or (aref results 6)
+                                                      (make-hash-table :test 'eql))
+                             mode-line-process nil)
+                       (gandalf--render)))))
+               (fail (msg)
+                 (gandalf--with-live-buffer buf
+                   (when (and (= gen gandalf--generation) (not failed))
+                     (setq failed t
+                           mode-line-process " error")
+                     (force-mode-line-update)
+                     (gandalf--error "%s" msg))))
+               (optional (i what)
+                 (lambda (msg)
+                   (gandalf--log "%s unavailable: %s" what msg)
+                   (done i nil))))
+      (gandalf--gh (list "pr" "view" n "--json" gandalf--pr-fields)
+                   :json t
+                   :callback (lambda (pr) (done 0 pr))
+                   :errback #'fail)
+      (gandalf--gh (list "pr" "diff" n "--color" "never")
+                   :callback (lambda (d) (done 1 d))
+                   :errback #'fail)
+      (gandalf--api "GET" (format "%s/pulls/%s/comments?per_page=100" base n)
+                    :paginate t
+                    :accept (and html gandalf--full-media-type)
+                    :callback (lambda (cs) (done 2 cs))
+                    :errback #'fail)
+      (when html
+        (gandalf--api "GET" (format "%s/pulls/%s" base n)
+                      :accept gandalf--full-media-type
+                      :callback (lambda (pr) (done 3 pr))
+                      :errback (optional 3 "rendered markdown"))
+        (gandalf--api "GET" (format "%s/issues/%s/comments?per_page=100" base n)
+                      :paginate t
+                      :accept gandalf--full-media-type
+                      :callback (lambda (cs) (done 4 cs))
+                      :errback (optional 4 "rendered markdown"))
+        (gandalf--api "GET" (format "%s/pulls/%s/reviews?per_page=100" base n)
+                      :paginate t
+                      :accept gandalf--full-media-type
+                      :callback (lambda (rs) (done 5 rs))
+                      :errback (optional 5 "rendered markdown")))
+      (pcase-let ((`(,owner ,name) (split-string gandalf--repo "/")))
+        (gandalf--graphql gandalf--threads-query
+                          `((owner . ,owner) (name . ,name) (number . ,gandalf--number))
+                          :paginate t
+                          :callback (lambda (pages) (done 6 (gandalf--thread-table pages)))
+                          :errback (optional 6 "thread resolution state"))))))
+
+(defun gandalf--body-key (body)
+  "Return the key BODY is looked up by in `gandalf--html'."
+  (string-trim (gandalf--normalize body)))
+
+(defun gandalf--html-table (items)
+  "Return a table mapping the `body' of ITEMS to their `body_html'."
+  (let ((table (make-hash-table :test 'equal)))
+    (dolist (item items)
+      (let ((body (alist-get 'body item))
+            (html (alist-get 'body_html item)))
+        (when (and body html)
+          (puthash (gandalf--body-key body) html table))))
+    table))
+
+;;;;; Markdown
+
+(defvar-keymap gandalf-link-map
+  :doc "Keymap for links in rendered descriptions and comments."
+  :parent shr-map
+  "TAB" #'gandalf-toggle-section
+  "<backtab>" nil
+  "v" #'gandalf-request-review)
+
+(defun gandalf--mode-for-language (lang)
+  "Return a major mode for the code block language LANG, or nil."
+  (when (and lang (not (string-empty-p lang)))
+    (let ((name (downcase lang)))
+      (or (gandalf--mode-for-path (concat "x." name))
+          (cl-find-if #'fboundp
+                      (mapcar #'intern (list (concat name "-ts-mode")
+                                             (concat name "-mode"))))))))
+
+(defun gandalf--dom-text (dom)
+  "Return all the text inside DOM."
+  (if (fboundp 'dom-inner-text)
+      (dom-inner-text dom)
+    (with-no-warnings (dom-texts dom ""))))
+
+(defun gandalf--shr-code-block (text lang)
+  "Insert code block TEXT written in LANG."
+  (let ((lines (split-string (string-trim-right text "\n+") "\n")))
+    (setq lines
+          (cond ((equal lang "suggestion")
+                 (mapcar (lambda (l) (propertize l 'face 'gandalf-suggestion)) lines))
+                ((and gandalf-syntax-highlighting (gandalf--mode-for-language lang))
+                 (condition-case-unless-debug nil
+                     (gandalf--fontify-lines lines (gandalf--mode-for-language lang))
+                   (error lines)))
+                (t lines)))
+    (shr-ensure-newline)
+    (when (equal lang "suggestion")
+      (insert (propertize "Suggested change:" 'face 'gandalf-hint) "\n"))
+    (let ((start (point)))
+      (insert (string-join lines "\n") "\n")
+      (add-face-text-property start (point) 'fixed-pitch t))
+    (shr-ensure-newline)))
+
+(defun gandalf--shr-tag-pre (dom)
+  "Render the pre element DOM, highlighting its code."
+  (gandalf--shr-code-block (gandalf--dom-text dom) (dom-attr dom 'lang)))
+
+(defun gandalf--shr-tag-div (dom)
+  "Render the div element DOM; GitHub wraps highlighted code in one."
+  (let ((class (or (dom-attr dom 'class) "")))
+    (if (and (string-match "\\bhighlight-source-\\([[:alnum:]+#_-]+\\)" class)
+             (dom-by-tag dom 'pre))
+        (gandalf--shr-code-block (gandalf--dom-text (car (dom-by-tag dom 'pre)))
+                                 (match-string 1 class))
+      (shr-tag-div dom))))
+
+(defun gandalf--shr-tag-input (dom)
+  "Render the input element DOM, as used for task list checkboxes."
+  (when (equal (dom-attr dom 'type) "checkbox")
+    (insert (if (dom-attr dom 'checked) "☑ " "☐ "))))
+
+(defun gandalf--shr-tag-details (dom)
+  "Render the details element DOM with its summary first."
+  (let ((summary (car (dom-by-tag dom 'summary))))
+    (shr-ensure-newline)
+    (when summary
+      (let ((start (point)))
+        (insert "▸ ")
+        (shr-generic summary)
+        (add-face-text-property start (point) 'bold t))
+      (shr-ensure-newline))
+    (dolist (child (dom-children dom))
+      (unless (eq child summary)
+        (if (stringp child) (shr-insert child) (shr-descend child))))
+    (shr-ensure-newline)))
+
+(defun gandalf--render-html (html)
+  "Return HTML rendered by `shr' as a string with text properties."
+  (with-temp-buffer
+    (let ((dom (with-temp-buffer
+                 (insert html)
+                 (libxml-parse-html-region (point-min) (point-max))))
+          (shr-width gandalf-markdown-width)
+          (shr-max-width gandalf-markdown-width)
+          (shr-use-fonts nil)
+          (shr-use-colors nil)
+          (shr-inhibit-images t)
+          (shr-external-rendering-functions
+           (append '((pre . gandalf--shr-tag-pre)
+                     (div . gandalf--shr-tag-div)
+                     (input . gandalf--shr-tag-input)
+                     (details . gandalf--shr-tag-details))
+                   shr-external-rendering-functions)))
+      (shr-insert-document dom))
+    ;; Use a link map that leaves TAB for folding.
+    (let ((pos (point-min)))
+      (while (setq pos (text-property-not-all pos (point-max) 'keymap nil))
+        (let ((end (or (next-single-property-change pos 'keymap) (point-max))))
+          (when (eq (get-text-property pos 'keymap) shr-map)
+            (put-text-property pos end 'keymap gandalf-link-map))
+          (setq pos end))))
+    (string-trim (buffer-string) "[ \t\n]+" "[ \t\n]+")))
+
+(defun gandalf--markdown (body &optional html)
+  "Return BODY for display, rendered from HTML when possible.
+HTML defaults to the rendering of BODY in `gandalf--html'."
+  (let ((html (or html (and gandalf--html (gethash (gandalf--body-key body) gandalf--html)))))
+    (or (and gandalf-render-markdown html
+             (condition-case-unless-debug e
+                 (gandalf--render-html html)
+               (error (gandalf--log "rendering markdown failed: %s"
+                                    (error-message-string e))
+                      nil)))
+        (gandalf--fontify-body (gandalf--body-key body)))))
+
+;;;;; Syntax highlighting
+
+(defun gandalf--mode-for-path (path)
+  "Return the major mode `auto-mode-alist' gives for PATH, or nil.
+This follows the lookup done by `set-auto-mode'."
+  (let ((name (file-name-sans-versions path))
+        mode)
+    (while name
+      (let ((entry (or (let ((case-fold-search nil))
+                         (assoc-default name auto-mode-alist #'string-match))
+                       (and auto-mode-case-fold
+                            (let ((case-fold-search t))
+                              (assoc-default name auto-mode-alist #'string-match))))))
+        (if (and (consp entry) (cadr entry))
+            ;; (FUNCTION t): strip the matched suffix (e.g. ".gz") and retry.
+            (progn
+              (setq mode (or (car entry) mode))
+              (setq name (substring name 0 (match-beginning 0))))
+          (setq mode (or (if (consp entry) (car entry) entry) mode)
+                name nil))))
+    (and mode (symbolp mode) (fboundp mode) mode)))
+
+(defvar gandalf--fontify-buffers nil
+  "Alist of (MODE . BUFFER) used to fontify diff code.")
+
+(defun gandalf--fontify-buffer (mode)
+  "Return a hidden buffer in major MODE for fontifying code."
+  (let ((buf (alist-get mode gandalf--fontify-buffers)))
+    (unless (buffer-live-p buf)
+      (setq buf (generate-new-buffer (format " *gandalf-fontify-%s*" mode) t))
+      (with-current-buffer buf
+        ;; Delaying the mode hooks keeps things like LSP clients from
+        ;; starting in this throwaway buffer.
+        (let ((inhibit-message t)
+              (message-log-max nil))
+          (delay-mode-hooks (funcall mode))))
+      (setf (alist-get mode gandalf--fontify-buffers) buf))
+    buf))
+
+(defun gandalf--fontify-lines (lines mode)
+  "Return LINES fontified by major MODE, as a list of strings."
+  (with-current-buffer (gandalf--fontify-buffer mode)
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (erase-buffer)
+      (insert (string-join lines "\n"))
+      (font-lock-ensure)
+      (let ((result (split-string (buffer-string) "\n")))
+        (if (= (length result) (length lines)) result lines)))))
+
+(defun gandalf--highlight-file (file)
+  "Return FILE's diff lines with their text syntax highlighted.
+The old side (removed and context lines) and the new side (added and
+context lines) are fontified separately so each is valid code."
+  (let* ((lines (gandalf--file-lines file))
+         (mode (and gandalf-syntax-highlighting
+                    (not (gandalf--file-binary file))
+                    (<= (length lines) gandalf-syntax-highlighting-max-lines)
+                    (gandalf--mode-for-path (gandalf--file-path file)))))
+    (if (null mode)
+        lines
+      (condition-case-unless-debug nil
+          (let* ((old (cl-remove-if-not (lambda (l) (memq (car l) '(context del))) lines))
+                 (new (cl-remove-if-not (lambda (l) (memq (car l) '(context add))) lines))
+                 (old-text (gandalf--fontify-lines (mapcar #'cadr old) mode))
+                 (new-text (gandalf--fontify-lines (mapcar #'cadr new) mode)))
+            (mapcar (lambda (l)
+                      (pcase (car l)
+                        ('del (cons 'del (cons (pop old-text) (cddr l))))
+                        ('add (cons 'add (cons (pop new-text) (cddr l))))
+                        ('context (pop old-text)
+                                  (cons 'context (cons (pop new-text) (cddr l))))
+                        (_ l)))
+                    lines))
+        (error lines)))))
+
+;;;;; Rendering
+
+(defun gandalf--button (label action &optional help)
+  "Insert a button showing LABEL that calls ACTION with no arguments.
+HELP is shown as its tooltip."
+  (insert-text-button (concat "[" label "]")
+                      'face 'gandalf-button
+                      'follow-link t
+                      'help-echo (or help label)
+                      'action (lambda (_) (funcall action))))
+
+(defun gandalf--gutter (old new)
+  "Return the line number gutter for OLD and NEW line numbers."
+  (when gandalf-show-line-numbers
+    (propertize (format "%4s %4s " (or old "") (or new "")) 'face 'line-number)))
+
+(defun gandalf--comment-prefix ()
+  "Return the `line-prefix' for comment lines."
+  (concat (gandalf--gutter nil nil) (propertize "  ┃ " 'face 'gandalf-comment-bar)))
+
+(defun gandalf--insert-indented (text prefix &rest props)
+  "Insert TEXT followed by a newline, displayed with PREFIX before each line.
+PROPS are added as text properties."
+  (let ((start (point)))
+    (insert text "\n")
+    (add-text-properties start (point)
+                         (append (list 'line-prefix prefix 'wrap-prefix prefix) props))))
+
+(defun gandalf--section (key heading body-fn)
+  "Insert a foldable section identified by KEY.
+HEADING is inserted on its own line and BODY-FN is called to insert
+the body.  Folded state is kept in `gandalf--folded'."
+  (let ((hstart (point)))
+    (insert heading "\n")
+    (let ((bstart (point)))
+      (funcall body-fn)
+      (gandalf--make-foldable key hstart bstart (point)))))
+
+(defun gandalf--make-foldable (key hstart bstart end)
+  "Make the text from BSTART to END fold under the heading at HSTART.
+KEY identifies the block in `gandalf--folded'.  The heading runs
+from HSTART to BSTART, which must be at the start of a line."
+  (when (> end bstart)
+    (let ((ov (make-overlay (1- bstart) (1- end))))
+      (overlay-put ov 'gandalf-section key)
+      (overlay-put ov 'evaporate t)
+      (overlay-put ov 'before-string nil)
+      (when (member key gandalf--folded)
+        (gandalf--fold ov t))
+      (put-text-property hstart bstart 'gandalf-fold ov))))
+
+(defun gandalf--fold (ov fold)
+  "Fold the block of overlay OV if FOLD is non-nil, else unfold it."
+  (overlay-put ov 'invisible (and fold 'gandalf-fold))
+  (overlay-put ov 'after-string (and fold (propertize " …" 'face 'gandalf-hint))))
+
+(defun gandalf--insert-block (key heading-fn body-fn)
+  "Insert a foldable block identified by KEY.
+HEADING-FN inserts its first line, including the newline, and
+BODY-FN the rest."
+  (let ((hstart (point)))
+    (funcall heading-fn)
+    (let ((bstart (point)))
+      (funcall body-fn)
+      (gandalf--make-foldable key hstart bstart (point)))))
+
+(defun gandalf--render ()
+  "Redisplay the pull request from the buffer's data."
+  (let ((inhibit-read-only t)
+        (positions (gandalf--save-positions)))
+    (delete-all-overlays)
+    (erase-buffer)
+    (let-alist gandalf--pr
+      (gandalf--insert-header)
+      (gandalf--section "description" (propertize "Description" 'face 'gandalf-heading)
+                        (lambda ()
+                          (gandalf--insert-indented
+                           (if (string-blank-p (or .body ""))
+                               (propertize "No description provided." 'face 'gandalf-hint)
+                             (gandalf--markdown .body))
+                           "  ")))
+      (insert "\n")
+      (gandalf--insert-reviews .reviews)
+      (gandalf--insert-conversation .comments)
+      (let ((unplaced (gandalf--insert-files (gandalf--threads gandalf--comments))))
+        (when unplaced
+          (insert "\n")
+          (gandalf--section
+           "outdated"
+           (propertize (format "Outdated comments (%d)" (length unplaced))
+                       'face 'gandalf-heading)
+           (lambda () (mapc #'gandalf--insert-outdated-thread unplaced))))))
+    (gandalf--restore-positions positions)))
+
+(defun gandalf--save-positions ()
+  "Return the line positions of point and of windows showing the buffer."
+  (cons (line-number-at-pos)
+        (mapcar (lambda (w)
+                  (list w (line-number-at-pos (window-start w))
+                        (line-number-at-pos (window-point w))))
+                (get-buffer-window-list nil nil t))))
+
+(defun gandalf--restore-positions (positions)
+  "Restore POSITIONS saved by `gandalf--save-positions'."
+  (cl-flet ((pos (line) (save-excursion
+                          (goto-char (point-min))
+                          (forward-line (1- line))
+                          (point))))
+    (goto-char (pos (car positions)))
+    (pcase-dolist (`(,w ,start ,pt) (cdr positions))
+      (when (window-live-p w)
+        (set-window-start w (pos start) t)
+        (set-window-point w (pos pt))))))
+
+(defun gandalf--field (label value &optional face)
+  "Insert header field LABEL with VALUE, using FACE for VALUE."
+  (when (and value (not (equal value "")))
+    (insert (propertize (format "%-10s" label) 'face 'gandalf-label)
+            (if face (propertize value 'face face) value)
+            "\n")))
+
+(defun gandalf--checks-summary (rollup)
+  "Summarize the status check ROLLUP, or return nil if there are none."
+  (when rollup
+    (let ((passed 0) (failed 0) (pending 0) (skipped 0))
+      (dolist (c rollup)
+        (let-alist c
+          (pcase (or .conclusion .state)
+            ("SUCCESS" (cl-incf passed))
+            ((or "FAILURE" "ERROR" "TIMED_OUT" "CANCELLED" "ACTION_REQUIRED"
+                 "STARTUP_FAILURE")
+             (cl-incf failed))
+            ((or "NEUTRAL" "SKIPPED" "STALE") (cl-incf skipped))
+            (_ (cl-incf pending)))))
+      (string-join
+       (delq nil
+             (list (and (> failed 0) (propertize (format "%d failed" failed) 'face 'gandalf-bad))
+                   (and (> pending 0) (propertize (format "%d pending" pending) 'face 'gandalf-pending))
+                   (and (> passed 0) (propertize (format "%d passed" passed) 'face 'gandalf-good))
+                   (and (> skipped 0) (format "%d skipped" skipped))))
+       ", "))))
+
+(defun gandalf--insert-header ()
+  "Insert the pull request title and metadata."
+  (let-alist gandalf--pr
+    (insert (propertize (format "#%d %s" .number .title) 'face 'gandalf-title) "\n\n")
+    (gandalf--field "State" (concat (gandalf--humanize .state) (if .isDraft " (draft)" ""))
+                    (pcase .state ("OPEN" 'gandalf-good) ("MERGED" 'font-lock-keyword-face)
+                           (_ 'gandalf-bad)))
+    (gandalf--field "Author" .author.login)
+    (gandalf--field "Branch" (format "%s → %s" .headRefName .baseRefName))
+    (gandalf--field "Review" (gandalf--humanize .reviewDecision)
+                    (gandalf--review-face .reviewDecision))
+    (gandalf--field "Checks" (gandalf--checks-summary .statusCheckRollup))
+    (gandalf--field "Changes" (format "%s %s in %d files"
+                                      (propertize (format "+%d" (or .additions 0))
+                                                  'face 'gandalf-good)
+                                      (propertize (format "-%d" (or .deletions 0))
+                                                  'face 'gandalf-bad)
+                                      (or .changedFiles (length gandalf--files))))
+    (gandalf--field "Requested"
+                    (string-join (mapcar (lambda (r) (let-alist r (or .login .slug .name)))
+                                         .reviewRequests)
+                                 ", "))
+    (gandalf--field "Labels" (string-join (mapcar (lambda (l) (alist-get 'name l)) .labels)
+                                          ", "))
+    (gandalf--field "Updated" (gandalf--ago .updatedAt) 'gandalf-hint)
+    (gandalf--field "URL" .url 'link)
+    (insert "\n")
+    (gandalf--button "Review changes" (lambda () (call-interactively #'gandalf-submit-review))
+                     "Comment, approve or request changes")
+    (insert " ")
+    (gandalf--button "Add comment" #'gandalf-conversation-comment
+                     "Add a comment to the conversation")
+    (insert "\n\n")))
+
+(defun gandalf--insert-reviews (reviews)
+  "Insert the REVIEWS section, skipping empty comment-only reviews."
+  (let ((reviews (cl-remove-if (lambda (r)
+                                 (let-alist r
+                                   (and (equal .state "COMMENTED")
+                                        (string-blank-p (or .body "")))))
+                               reviews)))
+    (when reviews
+      (gandalf--section
+       "reviews" (propertize (format "Reviews (%d)" (length reviews)) 'face 'gandalf-heading)
+       (lambda ()
+         (dolist (r reviews)
+           (let-alist r
+             (gandalf--insert-block
+              (format "review:%s:%s" .author.login .submittedAt)
+              (lambda ()
+                (insert "  " (propertize (or .author.login "ghost") 'face 'gandalf-comment-header)
+                        " " (propertize (gandalf--humanize .state) 'face (gandalf--review-face .state))
+                        " " (propertize (gandalf--ago .submittedAt) 'face 'gandalf-hint) "\n"))
+              (lambda ()
+                (unless (string-blank-p (or .body ""))
+                  (gandalf--insert-indented (gandalf--markdown .body) "    ")
+                  (insert "    ")
+                  (let ((author .author.login) (body .body))
+                    (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
+                                     "Reply, quoting this review"))
+                  (insert "\n"))))))))
+      (insert "\n"))))
+
+(defun gandalf--insert-conversation (comments)
+  "Insert the conversation COMMENTS section."
+  (gandalf--section
+   "conversation"
+   (propertize (format "Conversation (%d)" (length comments)) 'face 'gandalf-heading)
+   (lambda ()
+     (dolist (c comments)
+       (let-alist c
+         (gandalf--insert-block
+          (format "comment:%s:%s" .author.login .createdAt)
+          (lambda ()
+            (insert "  " (propertize (or .author.login "ghost") 'face 'gandalf-comment-header)
+                    " " (propertize (gandalf--ago .createdAt) 'face 'gandalf-hint) "\n"))
+          (lambda ()
+            (gandalf--insert-indented (gandalf--markdown .body) "    ")
+            (insert "    ")
+            (let ((author .author.login) (body .body))
+              (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
+                               "Reply, quoting this comment"))
+            (insert "\n")))))
+     (insert "  ")
+     (gandalf--button "Add comment" #'gandalf-conversation-comment
+                      "Add a comment to the conversation")
+     (insert "\n")))
+  (insert "\n"))
+
+(defun gandalf--thread-key (path side line)
+  "Return the key used to place a thread on PATH at SIDE and LINE."
+  (format "%s\0%s\0%s" path side line))
+
+(defun gandalf--insert-files (threads)
+  "Insert the diff with THREADS placed below their lines.
+Return the threads that could not be placed."
+  (let ((table (make-hash-table :test 'equal))
+        unplaced)
+    (dolist (th threads)
+      (let-alist (car th)
+        (cond ((equal .subject_type "file")
+               (push th (gethash (gandalf--thread-key .path "FILE" nil) table)))
+              (.line
+               (push th (gethash (gandalf--thread-key .path (or .side "RIGHT") .line) table)))
+              (t (push th unplaced)))))
+    (maphash (lambda (k v) (puthash k (nreverse v) table)) table)
+    (gandalf--section
+     "files"
+     (propertize (format "Files changed (%d)" (length gandalf--files)) 'face 'gandalf-heading)
+     (lambda ()
+       (dolist (f gandalf--files)
+         (gandalf--insert-file f table))))
+    (maphash (lambda (_ v) (setq unplaced (append unplaced v))) table)
+    unplaced))
+
+(defun gandalf--insert-file (file table)
+  "Insert FILE's diff, placing threads from TABLE and removing them."
+  (let* ((path (gandalf--file-path file))
+         (lines (gandalf--highlight-file file))
+         (file-key (gandalf--thread-key path "FILE" nil))
+         (adds (cl-count 'add lines :key #'car))
+         (dels (cl-count 'del lines :key #'car))
+         (heading (concat
+                   (propertize (format "%-9s " (gandalf--file-status file))
+                               'face 'gandalf-hint)
+                   (propertize (if (equal (gandalf--file-status file) "renamed")
+                                   (format "%s → %s" (gandalf--file-old file) path)
+                                 path)
+                               'face 'gandalf-file-header)
+                   " "
+                   (propertize (format "+%d" adds) 'face 'gandalf-good)
+                   " "
+                   (propertize (format "-%d" dels) 'face 'gandalf-bad))))
+    (gandalf--section
+     (concat "file:" path)
+     (propertize heading 'gandalf-file-header path 'gandalf-path path)
+     (lambda ()
+       (let ((start (point)))
+         (insert "  ")
+         (gandalf--button "Comment on file" (lambda () (gandalf--comment-on-file path))
+                          (format "Write a comment about %s" path))
+         (insert "\n")
+         (put-text-property start (point) 'gandalf-path path))
+       (dolist (th (gethash file-key table))
+         (gandalf--insert-thread th))
+       (remhash file-key table)
+       (when (gandalf--file-binary file)
+         (insert (propertize "  Binary file not shown.\n" 'face 'gandalf-hint)))
+       (dolist (l lines)
+         (gandalf--insert-diff-line path l)
+         (pcase-let ((`(,kind ,_ ,old ,new) l))
+           (dolist (key (delq nil
+                              (list (and new (memq kind '(add context))
+                                         (gandalf--thread-key path "RIGHT" new))
+                                    (and old (memq kind '(del context))
+                                         (gandalf--thread-key path "LEFT" old)))))
+             (dolist (th (gethash key table))
+               (gandalf--insert-thread th))
+             (remhash key table))))))))
+
+(defun gandalf--insert-diff-line (path line)
+  "Insert diff LINE of file PATH."
+  (pcase-let* ((`(,kind ,text ,old ,new) line)
+               (start (point)))
+    (insert (pcase kind
+              ('add "+")
+              ('del "-")
+              ('context " ")
+              (_ ""))
+            text
+            "\n")
+    ;; Appending keeps the syntax highlighting foreground on top of
+    ;; the diff background.
+    (add-face-text-property start (point)
+                            (pcase kind
+                              ('add 'gandalf-diff-added)
+                              ('del 'gandalf-diff-removed)
+                              ('hunk 'gandalf-diff-hunk-header)
+                              ('meta 'gandalf-hint)
+                              (_ 'gandalf-diff-context))
+                            t)
+    (add-text-properties
+     start (point)
+     (list 'line-prefix (gandalf--gutter old new)
+           'gandalf-path path
+           'gandalf-kind kind
+           'gandalf-text (substring-no-properties text)
+           'gandalf-old old
+           'gandalf-new new))))
+
+(defun gandalf--thread-of (root)
+  "Return the GraphQL data of the thread whose first comment is ROOT."
+  (and gandalf--thread-info (gethash (alist-get 'id root) gandalf--thread-info)))
+
+(defun gandalf--insert-thread (thread)
+  "Insert the comments of THREAD.
+Resolved threads start folded, like on GitHub."
+  (let* ((start (point))
+         (root (car thread))
+         (info (gandalf--thread-of root))
+         (key (format "thread:%s" (alist-get 'id root))))
+    (when (and (alist-get 'isResolved info)
+               (not (member key gandalf--unfolded)))
+      (cl-pushnew key gandalf--folded :test #'equal))
+    (dolist (c thread)
+      (gandalf--insert-comment c))
+    (when (alist-get 'isResolved info)
+      (save-excursion
+        (goto-char start)
+        (end-of-line)
+        (insert (propertize (format "  ✓ resolved%s"
+                                    (if-let* ((by (let-alist info .resolvedBy.login)))
+                                        (concat " by " by) ""))
+                            'face 'gandalf-good))))
+    (let ((bstart (point)))
+      (gandalf--button "Reply" (lambda () (gandalf--reply-to root))
+                       "Reply to this thread")
+      (cond
+       ((and (alist-get 'isResolved info) (alist-get 'viewerCanUnresolve info))
+        (insert " ")
+        (gandalf--button "Unresolve" (lambda () (gandalf--set-resolved root nil))
+                         "Mark this conversation as unresolved"))
+       ((and info (not (alist-get 'isResolved info)) (alist-get 'viewerCanResolve info))
+        (insert " ")
+        (gandalf--button "Resolve" (lambda () (gandalf--set-resolved root t))
+                         "Resolve this conversation")))
+      (insert "\n")
+      (add-text-properties bstart (point)
+                           (list 'line-prefix (gandalf--comment-prefix)
+                                 'wrap-prefix (gandalf--comment-prefix))))
+    (gandalf--make-foldable key
+                            start
+                            (save-excursion (goto-char start) (forward-line 1) (point))
+                            (point))
+    (insert (propertize "\n" 'line-prefix (gandalf--gutter nil nil)))
+    (add-text-properties start (point) (list 'gandalf-thread (car thread)))
+    (put-text-property start (1+ start) 'gandalf-thread-start t)))
+
+(defun gandalf--insert-comment (comment)
+  "Insert review COMMENT."
+  (let-alist comment
+    (let ((prefix (gandalf--comment-prefix))
+          (start (point))
+          (suggestions (gandalf--suggestions .body)))
+      (gandalf--insert-indented
+       (concat (propertize (or .user.login "ghost") 'face 'gandalf-comment-header)
+               " " (propertize (gandalf--ago .created_at) 'face 'gandalf-hint)
+               (if (and (null .line) (null .in_reply_to_id)
+                        (not (equal .subject_type "file")))
+                   (propertize " (outdated)" 'face 'gandalf-pending)
+                 ""))
+       prefix)
+      (gandalf--insert-indented (gandalf--markdown .body .body_html) prefix)
+      (when suggestions
+        (gandalf--insert-indented
+         (propertize (substitute-command-keys
+                      (if (cdr suggestions)
+                          (format "%d suggested changes: \\[gandalf-apply-suggestion] to apply"
+                                  (length suggestions))
+                        "Suggested change: \\[gandalf-apply-suggestion] to apply"))
+                     'face 'gandalf-hint)
+         prefix))
+      (add-text-properties start (point) (list 'gandalf-comment comment)))))
+
+(defun gandalf--fontify-body (body)
+  "Return comment BODY with suggestion blocks highlighted."
+  (let ((lines (split-string body "\n"))
+        in-block close out)
+    (dolist (l lines)
+      (cond
+       ((and (not in-block) (string-match gandalf--fence-regexp l))
+        (let ((fence (match-string 1 l)))
+          (setq in-block t
+                close (concat "\\`[ \t]*" (regexp-quote (substring fence 0 1))
+                              (format "\\{%d,\\}" (length fence)) "[ \t]*\\'")))
+        (push (propertize l 'face 'gandalf-hint) out))
+       ((and in-block (string-match close l))
+        (setq in-block nil)
+        (push (propertize l 'face 'gandalf-hint) out))
+       (in-block (push (propertize l 'face 'gandalf-suggestion) out))
+       (t (push l out))))
+    (string-join (nreverse out) "\n")))
+
+(defun gandalf--insert-outdated-thread (thread)
+  "Insert THREAD, whose lines are no longer in the diff, with context."
+  (let-alist (car thread)
+    (insert "  " (propertize (format "%s:%s" .path (or .original_line .line "?"))
+                             'face 'gandalf-file-header)
+            "\n")
+    (let ((context (last (split-string (gandalf--normalize .diff_hunk) "\n") 4)))
+      (dolist (l context)
+        (unless (string-empty-p l)
+          (insert (propertize (concat l "\n")
+                              'face (cond ((string-prefix-p "+" l) 'gandalf-diff-added)
+                                          ((string-prefix-p "-" l) 'gandalf-diff-removed)
+                                          ((string-prefix-p "@@" l) 'gandalf-diff-hunk-header)
+                                          (t 'gandalf-diff-context))
+                              'line-prefix (gandalf--gutter nil nil))))))
+    (gandalf--insert-thread thread)))
+
+;;;;; Navigation and folding
+
+(defun gandalf-toggle-section ()
+  "Fold or unfold the section at point."
+  (interactive nil gandalf-pr-mode)
+  (let ((ov (get-text-property (line-beginning-position) 'gandalf-fold)))
+    (unless ov
+      (let ((inner (car (sort (cl-remove-if-not (lambda (o) (overlay-get o 'gandalf-section))
+                                                (overlays-at (point)))
+                              (lambda (a b) (< (- (overlay-end a) (overlay-start a))
+                                               (- (overlay-end b) (overlay-start b))))))))
+        (unless inner (user-error "Not in a section"))
+        (goto-char (overlay-start inner))
+        (setq ov (get-text-property (line-beginning-position) 'gandalf-fold))))
+    (when ov
+      (let ((key (overlay-get ov 'gandalf-section)))
+        (if (overlay-get ov 'invisible)
+            (progn (gandalf--fold ov nil)
+                   (setq gandalf--folded (delete key gandalf--folded))
+                   (cl-pushnew key gandalf--unfolded :test #'equal))
+          (gandalf--fold ov t)
+          (setq gandalf--unfolded (delete key gandalf--unfolded))
+          (push key gandalf--folded))
+        (beginning-of-line)))))
+
+(defun gandalf--goto-prop (prop forward)
+  "Move to the next region with non-nil PROP, or previous unless FORWARD."
+  (let ((match (save-excursion
+                 (if forward
+                     (text-property-search-forward prop nil nil t)
+                   (text-property-search-backward prop nil nil t)))))
+    (if match
+        (goto-char (prop-match-beginning match))
+      (message "No %s %s" (if forward "next" "previous")
+               (if (eq prop 'gandalf-file-header) "file" "comment")))))
+
+(defun gandalf-next-file ()
+  "Move to the next file."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--goto-prop 'gandalf-file-header t))
+
+(defun gandalf-previous-file ()
+  "Move to the previous file."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--goto-prop 'gandalf-file-header nil))
+
+(defun gandalf-next-thread ()
+  "Move to the next comment thread."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--goto-prop 'gandalf-thread-start t))
+
+(defun gandalf-previous-thread ()
+  "Move to the previous comment thread."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--goto-prop 'gandalf-thread-start nil))
+
+(defun gandalf--remote-matches-p (root repo)
+  "Return non-nil if a git remote of the checkout at ROOT is REPO."
+  (let ((default-directory root)
+        (re (concat "[:/]" (regexp-quote repo) "\\(?:\\.git\\)?/?\\'")))
+    (with-temp-buffer
+      (and (eq 0 (ignore-errors (process-file "git" nil t nil "remote" "-v")))
+           (cl-some (lambda (l) (let ((f (split-string l)))
+                                  (and (cadr f) (string-match-p re (cadr f)))))
+                    (split-string (buffer-string) "\n" t))))))
+
+(defun gandalf--repo-root ()
+  "Return the root of the local checkout of the pull request's repository.
+Signal a user error if `gandalf--dir' is not inside one."
+  (let ((root (and gandalf--dir (locate-dominating-file gandalf--dir ".git"))))
+    (unless (and root (gandalf--remote-matches-p root gandalf--repo))
+      (user-error "%s is not inside a checkout of %s"
+                  (abbreviate-file-name (or gandalf--dir default-directory))
+                  gandalf--repo))
+    root))
+
+(defun gandalf-visit-file ()
+  "Visit the file at point in the local working tree."
+  (interactive nil gandalf-pr-mode)
+  (let* ((pos (line-beginning-position))
+         (path (or (get-text-property pos 'gandalf-path)
+                   (user-error "No file at point")))
+         (line (get-text-property pos 'gandalf-new))
+         (file (expand-file-name path (gandalf--repo-root))))
+    (unless (file-exists-p file)
+      (user-error "%s does not exist locally" path))
+    (find-file-other-window file)
+    (when line
+      (goto-char (point-min))
+      (forward-line (1- line)))))
+
+(defun gandalf-browse ()
+  "Open the pull request in a web browser."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (browse-url (alist-get 'url gandalf--pr)))
+
+(defun gandalf--ensure-loaded ()
+  "Signal a user error unless the pull request has been loaded."
+  (unless gandalf--pr
+    (user-error "The pull request is still loading")))
+
+;;;; Composing comments
+
+(defvar-local gandalf--compose-send nil
+  "Function called with the text and a completion callback to send it.")
+(defvar-local gandalf--compose-allow-empty nil
+  "Non-nil if an empty message may be sent.")
+(defvar-local gandalf--compose-suggestion nil
+  "Text of the commented lines, used to start a suggested change.")
+
+(defvar-keymap gandalf-compose-mode-map
+  :doc "Keymap for `gandalf-compose-mode'."
+  "C-c C-c" #'gandalf-compose-send
+  "C-c C-k" #'gandalf-compose-cancel
+  "C-c C-s" #'gandalf-compose-insert-suggestion)
+
+(define-minor-mode gandalf-compose-mode
+  "Minor mode for writing a comment or review to send to GitHub.
+
+\\{gandalf-compose-mode-map}"
+  :lighter " Gandalf-Compose")
+
+(cl-defun gandalf--compose (title send &key allow-empty suggestion initial)
+  "Pop up a buffer to write a message described by TITLE.
+SEND is called with the text and a callback taking nil on success or
+an error message.  ALLOW-EMPTY permits an empty message.  SUGGESTION
+is the text of the commented lines.  INITIAL is the initial text."
+  (let ((buf (generate-new-buffer (format "*gandalf-compose: %s*" title))))
+    (with-current-buffer buf
+      (funcall gandalf-compose-major-mode)
+      (gandalf-compose-mode 1)
+      (setq gandalf--compose-send send
+            gandalf--compose-allow-empty allow-empty
+            gandalf--compose-suggestion suggestion)
+      (when initial
+        (insert initial)
+        (set-buffer-modified-p nil))
+      (setq header-line-format
+            (concat
+             (propertize title 'face 'bold) "  "
+             (substitute-command-keys
+              (concat "\\[gandalf-compose-send] send, \\[gandalf-compose-cancel] cancel"
+                      (if suggestion ", \\[gandalf-compose-insert-suggestion] suggest change"
+                        ""))))))
+    (pop-to-buffer buf '((display-buffer-reuse-window display-buffer-below-selected)
+                         (window-height . 12)))))
+
+(defun gandalf-compose-send ()
+  "Send the message in the current buffer."
+  (interactive nil gandalf-compose-mode)
+  (let ((text (string-trim (buffer-string)))
+        (buf (current-buffer)))
+    (when (and (string-empty-p text) (not gandalf--compose-allow-empty))
+      (user-error "Nothing to send"))
+    (setq mode-line-process " sending…")
+    (force-mode-line-update)
+    (funcall gandalf--compose-send text
+             (lambda (err)
+               (gandalf--with-live-buffer buf
+                 (if err
+                     (progn (setq mode-line-process " failed")
+                            (force-mode-line-update)
+                            (gandalf--error "%s" err))
+                   (let ((win (get-buffer-window buf)))
+                     (if win (quit-window t win) (kill-buffer buf)))))))))
+
+(defun gandalf-compose-cancel ()
+  "Discard the message in the current buffer."
+  (interactive nil gandalf-compose-mode)
+  (when (or (string-blank-p (buffer-string))
+            (y-or-n-p "Discard this message? "))
+    (quit-window t)))
+
+(defun gandalf-compose-insert-suggestion ()
+  "Insert a suggested change block holding the commented lines."
+  (interactive nil gandalf-compose-mode)
+  (unless gandalf--compose-suggestion
+    (user-error "Suggestions can only be made on lines of the new file"))
+  (unless (bolp) (insert "\n"))
+  (let ((start (point)))
+    (insert "```suggestion\n" gandalf--compose-suggestion "\n```\n")
+    (goto-char (+ start (length "```suggestion\n")))))
+
+;;;; Commenting and reviewing
+
+(defun gandalf--line-at (pos)
+  "Return a plist describing the diff line at POS, or nil."
+  (let ((kind (get-text-property pos 'gandalf-kind)))
+    (when (memq kind '(add del context))
+      (list :path (get-text-property pos 'gandalf-path)
+            :kind kind
+            :text (get-text-property pos 'gandalf-text)
+            :side (if (eq kind 'del) "LEFT" "RIGHT")
+            :line (if (eq kind 'del)
+                      (get-text-property pos 'gandalf-old)
+                    (get-text-property pos 'gandalf-new))))))
+
+(defun gandalf--comment-target (beg end)
+  "Return a plist describing a comment on the diff lines from BEG to END."
+  (let* ((bpos (save-excursion (goto-char beg) (line-beginning-position)))
+         (epos (save-excursion (goto-char end) (line-beginning-position)))
+         (a (or (gandalf--line-at bpos) (user-error "Not on a diff line")))
+         (b (or (gandalf--line-at epos) (user-error "Region does not end on a diff line")))
+         texts left)
+    (unless (equal (plist-get a :path) (plist-get b :path))
+      (user-error "A comment cannot span several files"))
+    (save-excursion
+      (goto-char bpos)
+      (while (<= (point) epos)
+        (let ((l (gandalf--line-at (point))))
+          (cond ((null l))
+                ((eq (plist-get l :kind) 'del) (setq left t))
+                (t (push (plist-get l :text) texts))))
+        (forward-line 1)))
+    (let ((single (= bpos epos)))
+      (list :path (plist-get a :path)
+            :line (plist-get b :line)
+            :side (plist-get b :side)
+            :start-line (unless single (plist-get a :line))
+            :start-side (unless single (plist-get a :side))
+            :suggestion (and texts (not left) (string-join (nreverse texts) "\n"))
+            :label (format "%s:%s%s" (plist-get a :path)
+                           (if single "" (format "%s-" (plist-get a :line)))
+                           (plist-get b :line))))))
+
+(defun gandalf--after-change (buf message)
+  "Return a function to report success with MESSAGE and refresh BUF.
+The returned function takes the completion callback DONE and returns
+a callback for `gandalf--gh'."
+  (lambda (done)
+    (lambda (&rest _)
+      (funcall done nil)
+      (gandalf--message "%s" message)
+      (gandalf--with-live-buffer buf (gandalf-refresh)))))
+
+(defun gandalf-comment (beg end)
+  "Comment on the diff line at point, or the lines from BEG to END.
+On a comment, reply to its thread instead."
+  (interactive (if (use-region-p)
+                   (list (region-beginning) (max (region-beginning) (1- (region-end))))
+                 (list (point) (point)))
+               gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (cond
+   ((and (= beg end) (get-text-property (point) 'gandalf-thread))
+    (gandalf-reply))
+   ((and (= beg end) (get-text-property (line-beginning-position) 'gandalf-file-header))
+    (gandalf--comment-on-file (get-text-property (line-beginning-position) 'gandalf-path)))
+   (t
+    (let* ((target (gandalf--comment-target beg end))
+           (buf (current-buffer))
+           (number gandalf--number)
+           (oid (alist-get 'headRefOid gandalf--pr))
+           (ok (gandalf--after-change buf "Comment posted")))
+      (deactivate-mark)
+      (gandalf--compose
+       (format "Comment on %s" (plist-get target :label))
+       (lambda (text done)
+         (gandalf--with-live-buffer buf
+           (gandalf--api "POST" (format "repos/%s/pulls/%d/comments" gandalf--repo number)
+                         :body `((body . ,text)
+                                 (commit_id . ,oid)
+                                 (path . ,(plist-get target :path))
+                                 (line . ,(plist-get target :line))
+                                 (side . ,(plist-get target :side))
+                                 (start_line . ,(plist-get target :start-line))
+                                 (start_side . ,(plist-get target :start-side)))
+                         :callback (funcall ok done)
+                         :errback done)))
+       :suggestion (plist-get target :suggestion))))))
+
+(defun gandalf-reply ()
+  "Reply to the comment thread at point."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (gandalf--reply-to (or (get-text-property (point) 'gandalf-thread)
+                         (user-error "Not on a comment thread"))))
+
+(defun gandalf--reply-to (root)
+  "Reply to the review thread whose first comment is ROOT."
+  (let* ((buf (current-buffer))
+         (number gandalf--number)
+         (ok (gandalf--after-change buf "Reply posted")))
+    (let-alist root
+      (gandalf--compose
+       (format "Reply to %s on %s" .user.login .path)
+       (lambda (text done)
+         (gandalf--with-live-buffer buf
+           (gandalf--api "POST" (format "repos/%s/pulls/%d/comments/%d/replies" gandalf--repo
+                                        number .id)
+                         :body `((body . ,text))
+                         :callback (funcall ok done)
+                         :errback done)))))))
+
+(defun gandalf--quote (author body)
+  "Return BODY by AUTHOR quoted for a reply."
+  (concat "> @" (or author "ghost") " wrote:\n"
+          (mapconcat (lambda (l) (if (string-empty-p l) ">" (concat "> " l)))
+                     (split-string (string-trim (gandalf--normalize body)) "\n")
+                     "\n")
+          "\n\n"))
+
+(defun gandalf--quote-reply (author body)
+  "Write a conversation comment replying to BODY by AUTHOR."
+  (gandalf-conversation-comment (gandalf--quote author body)))
+
+(defun gandalf--comment-on-file (path)
+  "Write a comment about the file PATH as a whole."
+  (gandalf--ensure-loaded)
+  (let* ((buf (current-buffer))
+         (number gandalf--number)
+         (oid (alist-get 'headRefOid gandalf--pr))
+         (ok (gandalf--after-change buf "Comment posted")))
+    (gandalf--compose
+     (format "Comment on %s" path)
+     (lambda (text done)
+       (gandalf--with-live-buffer buf
+         (gandalf--api "POST" (format "repos/%s/pulls/%d/comments" gandalf--repo number)
+                       :body `((body . ,text)
+                               (commit_id . ,oid)
+                               (path . ,path)
+                               (subject_type . "file"))
+                       :callback (funcall ok done)
+                       :errback done))))))
+
+(defconst gandalf--resolve-mutation
+  "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
+  "GraphQL mutation resolving a review thread.")
+
+(defconst gandalf--unresolve-mutation
+  "mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
+  "GraphQL mutation unresolving a review thread.")
+
+(defun gandalf--set-resolved (root resolve)
+  "Resolve the thread whose first comment is ROOT, or unresolve it unless RESOLVE."
+  (let ((info (or (gandalf--thread-of root)
+                  (user-error "The resolution state of this thread is not known; try g")))
+        (buf (current-buffer))
+        (key (format "thread:%s" (alist-get 'id root))))
+    (gandalf--graphql (if resolve gandalf--resolve-mutation gandalf--unresolve-mutation)
+                      `((id . ,(alist-get 'id info)))
+                      :callback
+                      (lambda (pages)
+                        (let-alist (car pages)
+                          (when .errors
+                            (error "%s" (mapconcat (lambda (e) (alist-get 'message e))
+                                                   .errors "; "))))
+                        (gandalf--with-live-buffer buf
+                          ;; Fold on resolve, unfold on unresolve.
+                          (if resolve
+                              (setq gandalf--unfolded (delete key gandalf--unfolded))
+                            (setq gandalf--folded (delete key gandalf--folded)))
+                          (gandalf--message "Conversation %s" (if resolve "resolved" "unresolved"))
+                          (gandalf-refresh))))))
+
+(defun gandalf-toggle-resolved ()
+  "Resolve the comment thread at point, or unresolve it if it is resolved."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (let* ((root (or (get-text-property (point) 'gandalf-thread)
+                   (user-error "Not on a comment thread")))
+         (info (gandalf--thread-of root)))
+    (gandalf--set-resolved root (not (alist-get 'isResolved info)))))
+
+(defun gandalf-conversation-comment (&optional initial)
+  "Add a comment to the pull request conversation.
+INITIAL is the initial text of the comment."
+  (interactive nil gandalf-pr-mode)
+  (let* ((buf (current-buffer))
+         (n (number-to-string gandalf--number))
+         (ok (gandalf--after-change buf "Comment posted")))
+    (gandalf--compose
+     (format "Comment on #%s" n)
+     (lambda (text done)
+       (gandalf--with-live-buffer buf
+         (gandalf--gh (list "pr" "comment" n "--body-file" "-")
+                      :input text
+                      :callback (funcall ok done)
+                      :errback done)))
+     :initial initial)))
+
+(defun gandalf-submit-review (event)
+  "Submit a review of type EVENT: \"comment\", \"approve\" or \"request-changes\"."
+  (interactive (list (completing-read "Review: " '("comment" "approve" "request-changes")
+                                      nil t))
+               gandalf-pr-mode)
+  (let* ((buf (current-buffer))
+         (n (number-to-string gandalf--number))
+         (ok (gandalf--after-change buf (format "Review submitted (%s)" event))))
+    (gandalf--compose
+     (format "Review #%s: %s" n event)
+     (lambda (text done)
+       (gandalf--with-live-buffer buf
+         (gandalf--gh (append (list "pr" "review" n (concat "--" event))
+                              (unless (string-empty-p text) (list "--body-file" "-")))
+                      :input (unless (string-empty-p text) text)
+                      :callback (funcall ok done)
+                      :errback done)))
+     :allow-empty (equal event "approve"))))
+
+;;;; Suggestions
+
+(defun gandalf--suggestion-target (comment)
+  "Return (TARGET-LINES . HINT) for the lines a suggestion in COMMENT replaces."
+  (let-alist comment
+    (unless (equal (or .side "RIGHT") "RIGHT")
+      (user-error "This suggestion is on removed lines and cannot be applied"))
+    (let* ((end (or .original_line .line))
+           (start (or .original_start_line .start_line end))
+           (n (and end (1+ (- end start))))
+           (target (and n (gandalf--hunk-target-lines .diff_hunk n))))
+      (unless (and target (= (length target) n))
+        (user-error "Cannot work out which lines this suggestion replaces"))
+      (cons target (or .start_line .line start)))))
+
+(defun gandalf--read-suggestion (comment)
+  "Return the replacement lines of a suggestion in COMMENT, asking if several."
+  (let ((blocks (or (gandalf--suggestions (alist-get 'body comment))
+                    (user-error "This comment has no suggested change"))))
+    (if (null (cdr blocks))
+        (car blocks)
+      (let* ((choices (cl-loop for b in blocks for i from 1
+                               collect (cons (format "%d: %s" i
+                                                     (truncate-string-to-width
+                                                      (or (car b) "(delete lines)") 60))
+                                             b)))
+             (choice (completing-read "Suggestion: " choices nil t)))
+        (cdr (assoc choice choices))))))
+
+(defun gandalf-apply-suggestion (&optional method)
+  "Apply the suggested change in the comment at point.
+METHOD is `commit' or `local'; it defaults to
+`gandalf-apply-suggestion-method'."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (let* ((comment (or (get-text-property (point) 'gandalf-comment)
+                      (user-error "Not on a comment")))
+         (replacement (gandalf--read-suggestion comment))
+         (target (gandalf--suggestion-target comment))
+         (method (or method
+                     (if (eq gandalf-apply-suggestion-method 'ask)
+                         (intern (completing-read
+                                  "Apply suggestion: "
+                                  '("commit" "local") nil t nil nil "commit"))
+                       gandalf-apply-suggestion-method))))
+    (pcase method
+      ('commit (gandalf--apply-suggestion-commit comment (car target) (cdr target) replacement))
+      ('local (gandalf--apply-suggestion-local comment (car target) (cdr target) replacement))
+      (_ (user-error "Unknown method %s" method)))))
+
+(defun gandalf--url-path (path)
+  "URL-escape each segment of repository PATH."
+  (mapconcat #'url-hexify-string (split-string path "/") "/"))
+
+(defun gandalf--apply-suggestion-commit (comment target hint replacement)
+  "Commit REPLACEMENT for TARGET lines (near HINT) of COMMENT's file.
+The commit is made on the pull request's head branch."
+  (let-alist gandalf--pr
+    (let* ((buf (current-buffer))
+           (owner (or .headRepositoryOwner.login
+                      (user-error "The head repository of this pull request is gone")))
+           (repo .headRepository.name)
+           (branch .headRefName)
+           (path (alist-get 'path comment))
+           (contents (format "repos/%s/%s/contents/%s" owner repo (gandalf--url-path path))))
+      (unless (y-or-n-p (format "Commit suggestion to %s on %s/%s:%s? "
+                                path owner repo branch))
+        (user-error "Cancelled"))
+      (gandalf--message "Fetching %s…" path)
+      (gandalf--api
+       "GET" (concat contents "?ref=" (url-hexify-string branch))
+       :callback
+       (lambda (file)
+         (let* ((content (decode-coding-string
+                          (base64-decode-string
+                           (replace-regexp-in-string "\n" "" (alist-get 'content file)))
+                          'utf-8))
+                (new (gandalf--replace-lines content target hint replacement)))
+           (unless new
+             (error "The lines this suggestion replaces have changed on %s" branch))
+           (gandalf--with-live-buffer buf
+             (gandalf--api
+              "PUT" contents
+              :body `((message . ,(format "Apply suggestion from code review\n\nSuggested by @%s in %s"
+                                          (let-alist comment .user.login)
+                                          (alist-get 'html_url comment)))
+                      (content . ,(base64-encode-string (encode-coding-string new 'utf-8) t))
+                      (sha . ,(alist-get 'sha file))
+                      (branch . ,branch))
+              :callback
+              (lambda (res)
+                (let ((sha (or (let-alist res .commit.sha) "")))
+                  (gandalf--message "Committed suggestion to %s (%s)" branch
+                           (substring sha 0 (min 8 (length sha)))))
+                (gandalf--with-live-buffer buf (gandalf-refresh)))))))))))
+
+(defun gandalf--apply-suggestion-local (comment target hint replacement)
+  "Replace TARGET lines (near HINT) of COMMENT's file with REPLACEMENT locally."
+  (let* ((path (alist-get 'path comment))
+         (file (expand-file-name path (gandalf--repo-root)))
+         (number gandalf--number))
+    (unless (file-exists-p file)
+      (user-error "%s does not exist locally" path))
+    (with-current-buffer (find-file-noselect file)
+      (let* ((lines (split-string (buffer-substring-no-properties (point-min) (point-max)) "\n"))
+             (i (or (gandalf--find-lines lines target hint)
+                    (user-error "The lines this suggestion replaces are not in %s; is PR #%d checked out?"
+                                path number))))
+        (save-excursion
+          (goto-char (point-min))
+          (forward-line i)
+          (let ((beg (point)))
+            (forward-line (length target))
+            (let ((no-final-newline (and (eobp) (not (bolp)))))
+              (delete-region beg (point))
+              (goto-char beg)
+              (insert (mapconcat #'identity replacement "\n")
+                      (if (and no-final-newline replacement) "" (if replacement "\n" ""))))))
+        (pop-to-buffer (current-buffer))
+        (goto-char (point-min))
+        (forward-line i)
+        (gandalf--message "Applied suggestion to %s; save the buffer to keep it" path)))))
+
+;;;; Reviewers and agents
+
+(defun gandalf-request-review (reviewers)
+  "Request reviews from REVIEWERS.
+Reviewers are user logins, ORG/TEAM names, or \"@copilot\" for
+GitHub's Copilot code review agent."
+  (interactive
+   (progn
+     (gandalf--ensure-loaded)
+     (list (completing-read-multiple
+            "Request review from (comma separated): "
+            (delete-dups
+             (append gandalf-reviewer-candidates
+                     (mapcar (lambda (r) (let-alist r .author.login))
+                             (alist-get 'reviews gandalf--pr)))))))
+   gandalf-pr-mode)
+  (let ((reviewers (cl-remove-if #'string-blank-p (mapcar #'string-trim reviewers)))
+        (buf (current-buffer)))
+    (unless reviewers (user-error "No reviewers given"))
+    (gandalf--gh (list "pr" "edit" (number-to-string gandalf--number)
+                       "--add-reviewer" (string-join reviewers ","))
+                 :callback (lambda (_)
+                             (gandalf--message "Requested review from %s" (string-join reviewers ", "))
+                             (gandalf--with-live-buffer buf (gandalf-refresh))))))
+
+(defvar-local gandalf--agent-source nil
+  "Pull request buffer an agent review buffer belongs to.")
+(defvar-local gandalf--agent-output-start nil
+  "Marker at the start of the agent's output.")
+(defvar-local gandalf--agent-output-end nil
+  "Marker at the end of the agent's output, set when it finishes.")
+
+(defvar-keymap gandalf-agent-mode-map
+  :doc "Keymap for `gandalf-agent-mode'."
+  "C" #'gandalf-agent-post)
+
+(define-derived-mode gandalf-agent-mode special-mode "Gandalf-Agent"
+  "Major mode showing the output of a local review agent.
+
+\\{gandalf-agent-mode-map}"
+  (setq-local truncate-lines nil)
+  (visual-line-mode 1))
+
+(defun gandalf--agent-input ()
+  "Return the text sent to a local review agent."
+  (let-alist gandalf--pr
+    (format "%s\n# Pull request #%d: %s\n\n%s\n\n```diff\n%s```\n"
+            gandalf-agent-prompt .number .title
+            (string-trim (gandalf--normalize .body))
+            gandalf--raw-diff)))
+
+(defun gandalf-agent-review (command)
+  "Run the local review agent COMMAND on the pull request.
+The output is streamed into a buffer as it arrives."
+  (interactive
+   (progn
+     (gandalf--ensure-loaded)
+     (list (let* ((choice (completing-read "Review agent (or a shell command): "
+                                           gandalf-agent-commands nil nil nil nil
+                                           (caar gandalf-agent-commands))))
+             (or (cdr (assoc choice gandalf-agent-commands)) choice))))
+   gandalf-pr-mode)
+  (let* ((source (current-buffer))
+         (input (gandalf--agent-input))
+         (dir (or (ignore-errors (gandalf--repo-root))
+                  temporary-file-directory))
+         (buf (get-buffer-create (format "*gandalf-agent: %s*"
+                                         (string-trim (buffer-name) "\\*gandalf: " "\\*")))))
+    (with-current-buffer buf
+      (when-let* ((p (get-buffer-process buf)))
+        (delete-process p))
+      (gandalf-agent-mode)
+      (setq default-directory dir
+            gandalf--agent-source source)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (propertize (format "$ %s\n\n" command) 'face 'gandalf-hint)))
+      (setq gandalf--agent-output-start (point-max-marker)
+            gandalf--agent-output-end nil)
+      (setq mode-line-process " running…")
+      (gandalf--log "$ %s < (%d chars)" command (length input))
+      (let ((proc (make-process
+                   :name "gandalf-agent"
+                   :buffer buf
+                   :command (list shell-file-name shell-command-switch command)
+                   :connection-type 'pipe
+                   :noquery t
+                   :filter #'gandalf--agent-filter
+                   :sentinel #'gandalf--agent-sentinel)))
+        (set-marker (process-mark proc) (point-max))
+        (process-send-string proc input)
+        (process-send-eof proc)))
+    (display-buffer buf)))
+
+(defun gandalf--agent-filter (proc string)
+  "Insert agent output STRING from PROC at the end of its buffer."
+  (gandalf--with-live-buffer (process-buffer proc)
+    (let ((inhibit-read-only t)
+          (follow (= (point) (process-mark proc))))
+      (save-excursion
+        (goto-char (process-mark proc))
+        (insert string)
+        (set-marker (process-mark proc) (point)))
+      (when follow (goto-char (process-mark proc))))))
+
+(defun gandalf--agent-sentinel (proc _event)
+  "Report when the agent PROC finishes."
+  (unless (process-live-p proc)
+    (gandalf--with-live-buffer (process-buffer proc)
+      (let ((inhibit-read-only t)
+            (ok (and (eq (process-status proc) 'exit) (zerop (process-exit-status proc)))))
+        (setq mode-line-process (if ok " done" " failed"))
+        (setq gandalf--agent-output-end (copy-marker (process-mark proc)))
+        (gandalf--log "agent output:\n%s"
+                      (buffer-substring-no-properties gandalf--agent-output-start
+                                                      gandalf--agent-output-end))
+        (save-excursion
+          (goto-char (point-max))
+          (insert (propertize
+                   (if ok
+                       (substitute-command-keys
+                        "\n\nAgent finished.  \\<gandalf-agent-mode-map>\\[gandalf-agent-post] posts this review as a PR comment.\n")
+                     (format "\n\nAgent exited with status %s.\n" (process-exit-status proc)))
+                   'face 'gandalf-hint)))
+        (gandalf--message "Review agent %s" (if ok "finished" "failed"))))))
+
+(defun gandalf-agent-post ()
+  "Edit the agent's output and post it as a conversation comment."
+  (interactive nil gandalf-agent-mode)
+  (unless gandalf--agent-output-end
+    (user-error "The agent has not finished yet"))
+  (let ((text (buffer-substring-no-properties gandalf--agent-output-start
+                                              gandalf--agent-output-end))
+        (source gandalf--agent-source))
+    (unless (buffer-live-p source)
+      (user-error "The pull request buffer is gone"))
+    (with-current-buffer source
+      (let* ((n (number-to-string gandalf--number))
+             (ok (gandalf--after-change source "Agent review posted")))
+        (gandalf--compose
+         (format "Comment on #%s" n)
+         (lambda (body done)
+           (gandalf--with-live-buffer source
+             (gandalf--gh (list "pr" "comment" n "--body-file" "-")
+                          :input body
+                          :callback (funcall ok done)
+                          :errback done)))
+         :initial (string-trim text))))))
+
+(defun gandalf-checkout ()
+  "Check out the pull request branch in the local repository."
+  (interactive nil gandalf-pr-mode)
+  (let ((n (number-to-string gandalf--number)))
+    (when (y-or-n-p (format "Check out PR #%s in %s? " n (gandalf--repo-root)))
+      (gandalf--message "Checking out #%s…" n)
+      (gandalf--gh (list "pr" "checkout" n)
+                   :callback (lambda (_) (gandalf--message "Checked out PR #%s" n))))))
+
+;;;; Menu
+
+(transient-define-prefix gandalf-dispatch ()
+  "Commands for reviewing a pull request."
+  [["Review"
+    ("c" "Comment on line/region" gandalf-comment)
+    ("r" "Reply to thread" gandalf-reply)
+    ("C" "Conversation comment" gandalf-conversation-comment)
+    ("s" "Submit review" gandalf-submit-review)
+    ("A" "Apply suggestion" gandalf-apply-suggestion)
+    ("R" "Resolve/unresolve thread" gandalf-toggle-resolved)]
+   ["Reviewers"
+    ("v" "Request reviewers" gandalf-request-review)
+    ("V" "Run local agent" gandalf-agent-review)]
+   ["Navigate"
+    ("n" "Next file" gandalf-next-file :transient t)
+    ("p" "Previous file" gandalf-previous-file :transient t)
+    ("M-n" "Next comment" gandalf-next-thread :transient t)
+    ("M-p" "Previous comment" gandalf-previous-thread :transient t)
+    ("TAB" "Fold section" gandalf-toggle-section)]
+   ["Pull request"
+    ("g" "Refresh" gandalf-refresh)
+    ("o" "Open in browser" gandalf-browse)
+    ("k" "Check out" gandalf-checkout)
+    ("$" "Show log" gandalf-show-log)
+    ("RET" "Visit file" gandalf-visit-file)]])
+
+(provide 'gandalf)
+;;; gandalf.el ends here

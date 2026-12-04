@@ -1,0 +1,2 @@
+[{"number":42,"title":"Use fmt properly","repository":{"name":"widgets","nameWithOwner":"acme/widgets"},"author":{"login":"carol"},"isDraft":false,"state":"open","updatedAt":"2026-12-01T10:00:00Z","url":"https://github.example.com/acme/widgets/pull/42"},
+ {"number":3,"title":"Fix the thing","repository":{"name":"thing","nameWithOwner":"other/thing"},"author":{"login":"dave"},"isDraft":false,"state":"open","updatedAt":"2026-12-03T10:00:00Z","url":"https://github.example.com/other/thing/pull/3"}]

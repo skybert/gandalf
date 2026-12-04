@@ -1,0 +1,58 @@
+#!/bin/sh
+# Fake gh for gandalf_test.el.  Logs "ARGS <STDIN>" to $FAKE_GH_LOG and
+# replays canned responses from $FAKE_GH_DATA.
+stdin=$(cat)
+printf '%s <%s>\n' "$*" "$stdin" >> "$FAKE_GH_LOG"
+d=$FAKE_GH_DATA
+
+case "$1" in
+  fail) echo "something went wrong" >&2; exit 1 ;;
+  echo-stdin) printf 'host=%s repo=%s\n%s' "$GH_HOST" "$GH_REPO" "$stdin"; exit 0 ;;
+  search)
+    # Fail like gh does if gandalf ever relies on a local git checkout.
+    case "$*" in
+      *--author=@me*) cat "$d/search-author.json" ;;
+      *--assignee=@me*) cat "$d/search-assignee.json" ;;
+      *) echo "[]" ;;
+    esac ;;
+  pr)
+    if [ -z "$GH_REPO" ]; then echo "no git remotes found" >&2; exit 1; fi
+    case "$2" in
+      list) cat "$d/list.json" ;;
+      view) cat "$d/pr.json" ;;
+      diff) cat "$d/diff.txt" ;;
+      review|comment|edit|checkout) ;;
+      *) echo "fake-gh: unknown pr command $2" >&2; exit 1 ;;
+    esac ;;
+  api)
+    if [ "$2" = graphql ]; then
+      case "$*" in
+        *resolveReviewThread*) echo '{"data":{}}' ;;
+        *reviewThreads*)
+          if [ -n "$FAKE_GH_NO_GRAPHQL" ]; then echo "GraphQL: forbidden" >&2; exit 1; fi
+          cat "$d/threads.json" ;;
+        *) echo "fake-gh: unknown graphql query" >&2; exit 1 ;;
+      esac
+      exit 0
+    fi
+    method=$3 path=$4
+    case "$method $path" in
+      "GET repos/acme/widgets/pulls/42/comments"*)
+        case "$*" in
+          *full+json*) cat "$d/comments-full.json" ;;
+          *) cat "$d/comments.json" ;;
+        esac ;;
+      "GET repos/acme/widgets/pulls/42")
+        if [ -n "$FAKE_GH_NO_HTML" ]; then echo "HTTP 500" >&2; exit 1; fi
+        cat "$d/pr-full.json" ;;
+      "GET repos/acme/widgets/issues/42/comments"*) cat "$d/issue-comments-full.json" ;;
+      "GET repos/acme/widgets/pulls/42/reviews"*) echo "[[]]" ;;
+      "GET repos/carol/fork/contents/src/main.go?ref=fix-imports")
+        printf '{"sha":"filesha","encoding":"base64","content":"%s"}' \
+               "$(base64 < "$d/main.go" | tr -d '\r\n')" ;;
+      PUT*) echo '{"commit":{"sha":"deadbeef1234"}}' ;;
+      POST*) echo '{}' ;;
+      *) echo "fake-gh: unknown api call $method $path" >&2; exit 1 ;;
+    esac ;;
+  *) echo "fake-gh: unknown command $1" >&2; exit 1 ;;
+esac

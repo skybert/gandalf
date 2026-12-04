@@ -1,0 +1,860 @@
+;;; gandalf_test.el --- Tests for gandalf.el  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Run with `make test'.  Tests that exercise gh use a fake gh script
+;; (test/fake-gh) that replays canned responses and logs its arguments.
+
+;;; Code:
+
+(require 'ert)
+(require 'gandalf)
+
+(defconst gandalf-test--dir
+  (file-name-directory (or load-file-name buffer-file-name))
+  "Directory holding the tests.")
+
+;;;; Diff parsing
+
+(defconst gandalf-test--diff
+  "diff --git a/src/main.go b/src/main.go
+index 1111111..2222222 100644
+--- a/src/main.go
++++ b/src/main.go
+@@ -1,4 +1,5 @@
+ package main
+-import \"fmt\"
++import (
++\t\"fmt\"
++)
+
+@@ -10,2 +11,2 @@ func main() {
+ \tfmt.Println(\"a\")
+-\tfmt.Println(\"b\")
++\tfmt.Println(\"c\")
+\\ No newline at end of file
+diff --git a/new.txt b/new.txt
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1 @@
++hello
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+diff --git a/old name.txt b/new name.txt
+similarity index 100%
+rename from old name.txt
+rename to new name.txt
+diff --git a/logo.png b/logo.png
+Binary files a/logo.png and b/logo.png differ
+"
+  "A diff covering the cases the parser has to handle.")
+
+(ert-deftest gandalf-test-parse-diff-files ()
+  (let ((files (gandalf--parse-diff gandalf-test--diff)))
+    (should (equal (mapcar #'gandalf--file-path files)
+                   '("src/main.go" "new.txt" "gone.txt" "new name.txt" "logo.png")))
+    (should (equal (mapcar #'gandalf--file-status files)
+                   '("modified" "added" "deleted" "renamed" "modified")))
+    (should (equal (gandalf--file-old (nth 3 files)) "old name.txt"))
+    (should (gandalf--file-binary (nth 4 files)))
+    (should-not (gandalf--file-binary (nth 0 files)))))
+
+(ert-deftest gandalf-test-parse-diff-line-numbers ()
+  (let ((lines (gandalf--file-lines (car (gandalf--parse-diff gandalf-test--diff)))))
+    (should (equal lines
+                   '((hunk "@@ -1,4 +1,5 @@" nil nil)
+                     (context "package main" 1 1)
+                     (del "import \"fmt\"" 2 nil)
+                     (add "import (" nil 2)
+                     (add "\t\"fmt\"" nil 3)
+                     (add ")" nil 4)
+                     (context "" 3 5)
+                     (hunk "@@ -10,2 +11,2 @@ func main() {" nil nil)
+                     (context "\tfmt.Println(\"a\")" 10 11)
+                     (del "\tfmt.Println(\"b\")" 11 nil)
+                     (add "\tfmt.Println(\"c\")" nil 12)
+                     (meta "\\ No newline at end of file" nil nil))))))
+
+(ert-deftest gandalf-test-parse-diff-deleted-and-added ()
+  (let ((files (gandalf--parse-diff gandalf-test--diff)))
+    (should (equal (gandalf--file-lines (nth 1 files))
+                   '((hunk "@@ -0,0 +1 @@" nil nil) (add "hello" nil 1))))
+    (should (equal (gandalf--file-lines (nth 2 files))
+                   '((hunk "@@ -1 +0,0 @@" nil nil) (del "bye" 1 nil))))))
+
+(ert-deftest gandalf-test-parse-diff-crlf-and-empty ()
+  (should (null (gandalf--parse-diff "")))
+  (let ((f (car (gandalf--parse-diff
+                 "diff --git a/x b/x\r\n--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"))))
+    (should (equal (gandalf--file-lines f)
+                   '((hunk "@@ -1 +1 @@" nil nil) (del "a" 1 nil) (add "b" nil 1))))))
+
+(ert-deftest gandalf-test-parse-diff-header-looking-content ()
+  "Lines inside a hunk that look like headers are content."
+  (let ((f (car (gandalf--parse-diff
+                 "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n--- a\n+++ b\n"))))
+    (should (equal (gandalf--file-lines f)
+                   '((hunk "@@ -1,2 +1,2 @@" nil nil) (del "-- a" 1 nil) (add "++ b" nil 1))))))
+
+;;;; Suggestions
+
+(ert-deftest gandalf-test-suggestions ()
+  (should (equal (gandalf--suggestions "Looks good") nil))
+  (should (equal (gandalf--suggestions "Try:\n```suggestion\nfoo()\nbar()\n```\nthanks")
+                 '(("foo()" "bar()"))))
+  (should (equal (gandalf--suggestions "```suggestion\n```") '(())))
+  (should (equal (gandalf--suggestions "````suggestion\n```go\nx\n```\n````")
+                 '(("```go" "x" "```"))))
+  (should (equal (gandalf--suggestions "~~~ suggestion\r\na\r\n~~~") '(("a"))))
+  (should (equal (gandalf--suggestions "```suggestion\nunterminated") nil))
+  (should (equal (gandalf--suggestions "```go\nnot one\n```") nil))
+  (should (equal (gandalf--suggestions "```suggestion\na\n```\n```suggestion\nb\n```")
+                 '(("a") ("b")))))
+
+(ert-deftest gandalf-test-hunk-target-lines ()
+  (let ((hunk "@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three"))
+    (should (equal (gandalf--hunk-target-lines hunk 1) '("three")))
+    (should (equal (gandalf--hunk-target-lines hunk 2) '("TWO" "three")))
+    (should (equal (gandalf--hunk-target-lines hunk 3) '("one" "TWO" "three")))))
+
+(ert-deftest gandalf-test-find-lines ()
+  (let ((lines '("a" "x" "b" "x" "c")))
+    (should (= (gandalf--find-lines lines '("x") 2) 1))
+    (should (= (gandalf--find-lines lines '("x") 4) 3))
+    (should (= (gandalf--find-lines lines '("x" "c") 1) 3))
+    (should (null (gandalf--find-lines lines '("y") 1)))
+    (should (null (gandalf--find-lines lines '() 1)))
+    (should (= (gandalf--find-lines '("a\r" "b\r") '("b") 1) 1))))
+
+(ert-deftest gandalf-test-replace-lines ()
+  (should (equal (gandalf--replace-lines "a\nb\nc\n" '("b") 2 '("B1" "B2"))
+                 "a\nB1\nB2\nc\n"))
+  (should (equal (gandalf--replace-lines "a\nb\nc" '("c") 3 '("C")) "a\nb\nC"))
+  (should (equal (gandalf--replace-lines "a\nb\nc\n" '("a" "b") 1 '()) "c\n"))
+  (should (equal (gandalf--replace-lines "a\n" '("a") 1 '()) ""))
+  (should (equal (gandalf--replace-lines "a\r\nb\r\n" '("b") 2 '("X")) "a\r\nX\r\n"))
+  (should (null (gandalf--replace-lines "a\nb\n" '("zz") 1 '("X")))))
+
+;;;; Threads
+
+(ert-deftest gandalf-test-threads ()
+  (let* ((cs '(((id . 1) (body . "root a"))
+               ((id . 2) (body . "root b"))
+               ((id . 3) (in_reply_to_id . 1) (body . "reply a1"))
+               ((id . 4) (in_reply_to_id . 99) (body . "orphan"))
+               ((id . 5) (in_reply_to_id . 1) (body . "reply a2"))))
+         (threads (gandalf--threads cs)))
+    (should (equal (mapcar (lambda (th) (mapcar (lambda (c) (alist-get 'id c)) th)) threads)
+                   '((1 3 5) (2) (4))))))
+
+;;;; Helpers
+
+(ert-deftest gandalf-test-json-encode-drops-nil ()
+  (should (equal (json-parse-string (gandalf--json-encode '((a . 1) (b . nil) (c . "x")))
+                                    :object-type 'alist)
+                 '((a . 1) (c . "x")))))
+
+(ert-deftest gandalf-test-humanize-and-faces ()
+  (should (equal (gandalf--humanize "CHANGES_REQUESTED") "changes requested"))
+  (should (equal (gandalf--humanize nil) ""))
+  (should (eq (gandalf--review-face "APPROVED") 'gandalf-good))
+  (should (eq (gandalf--review-face "CHANGES_REQUESTED") 'gandalf-bad))
+  (should (eq (gandalf--review-face "") 'default)))
+
+(ert-deftest gandalf-test-checks-summary ()
+  (should (null (gandalf--checks-summary nil)))
+  (should (equal (substring-no-properties
+                  (gandalf--checks-summary '(((conclusion . "SUCCESS"))
+                                             ((conclusion . "FAILURE"))
+                                             ((state . "PENDING"))
+                                             ((conclusion . "SKIPPED"))
+                                             ((conclusion . "SUCCESS")))))
+                 "1 failed, 1 pending, 2 passed, 1 skipped")))
+
+(ert-deftest gandalf-test-url-path ()
+  (should (equal (gandalf--url-path "dir/a file#1.txt") "dir/a%20file%231.txt")))
+
+;;;; Async gh and rendering, against the fake gh
+
+(defvar gandalf-test--log nil "File the fake gh logs its calls to.")
+
+(defconst gandalf-test--url "https://github.example.com/acme/widgets/pull/42"
+  "URL of the pull request the fake gh serves.")
+
+(defmacro gandalf-test--with-fake-gh (&rest body)
+  "Run BODY with `gandalf-gh-program' pointing at the fake gh."
+  (declare (indent 0) (debug t))
+  `(let* ((gandalf-test--log (make-temp-file "gandalf-log"))
+          (gandalf-gh-program (expand-file-name "test/fake-gh" gandalf-test--dir))
+          (process-environment
+           (append (list (concat "FAKE_GH_LOG=" gandalf-test--log)
+                         (concat "FAKE_GH_DATA=" (expand-file-name "test/data" gandalf-test--dir)))
+                   process-environment)))
+     (unwind-protect (progn ,@body)
+       (delete-file gandalf-test--log))))
+
+(defun gandalf-test--wait (pred &optional timeout)
+  "Process events until PRED returns non-nil or TIMEOUT seconds pass."
+  (let ((deadline (+ (float-time) (or timeout 10))))
+    (while (and (not (funcall pred)) (< (float-time) deadline))
+      (accept-process-output nil 0.05))
+    (should (funcall pred))))
+
+(defun gandalf-test--calls ()
+  "Return the fake gh calls logged so far, one string per call."
+  (with-temp-buffer
+    (insert-file-contents gandalf-test--log)
+    (split-string (buffer-string) "\n" t)))
+
+(ert-deftest gandalf-test-gh-async ()
+  "gandalf--gh returns at once and calls back later."
+  (gandalf-test--with-fake-gh
+    (let (result err)
+      (let ((proc (gandalf--gh '("search" "prs" "--author=@me")
+                               :json t
+                               :callback (lambda (r) (setq result r)))))
+        (should (processp proc))
+        (should-not result))
+      (gandalf-test--wait (lambda () result))
+      (should (equal (alist-get 'number (car result)) 42))
+      (gandalf--gh '("fail") :errback (lambda (m) (setq err m)))
+      (gandalf-test--wait (lambda () err))
+      (should (equal err "something went wrong")))))
+
+(ert-deftest gandalf-test-gh-stdin-and-env ()
+  (gandalf-test--with-fake-gh
+    (let (out)
+      (gandalf--gh '("echo-stdin") :input "hello\nworld"
+                   :host "ghe.example.com" :repo "acme/widgets"
+                   :callback (lambda (r) (setq out r)))
+      (gandalf-test--wait (lambda () out))
+      (should (equal out "host=ghe.example.com repo=ghe.example.com/acme/widgets\nhello\nworld")))))
+
+(ert-deftest gandalf-test-api-paginate ()
+  (gandalf-test--with-fake-gh
+    (let (out)
+      (gandalf--api "GET" "repos/acme/widgets/pulls/42/comments" :paginate t
+                    :callback (lambda (r) (setq out r)))
+      (gandalf-test--wait (lambda () out))
+      (should (equal (mapcar (lambda (c) (alist-get 'id c)) out) '(100 101 102))))))
+
+(defun gandalf-test--open-pr ()
+  "Open PR 42 against the fake gh and wait until it is rendered."
+  (let ((buf (save-window-excursion (gandalf-view-pr gandalf-test--url "/") (current-buffer))))
+    (gandalf-test--wait (lambda () (buffer-local-value 'gandalf--pr buf)))
+    buf))
+
+(ert-deftest gandalf-test-view-pr-renders ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((text (buffer-string)))
+              (should (string-match-p "#42 Use fmt properly" text))
+              (should (string-match-p "This PR fixes the imports" text))
+              (should (string-match-p "Files changed (2)" text))
+              (should (string-match-p "Reviews (1)" text))
+              (should (string-match-p "Please use a constant" text))
+              (should (string-match-p "Suggested change" text))
+              (should (string-match-p "Outdated comments (1)" text))
+              (should (string-match-p "Old remark" text))
+              (should (string-match-p "1 passed" text)))
+            ;; The thread is placed right after its diff line.
+            (goto-char (point-min))
+            (search-forward "+\tfmt.Println(\"c\")")
+            (forward-line 1)
+            (should (equal (alist-get 'id (get-text-property (point) 'gandalf-thread)) 100))
+            (should (looking-at-p "alice"))
+            ;; Reply is shown in the same thread.
+            (should (search-forward "Agreed" nil t))
+            (should (equal (alist-get 'id (get-text-property (point) 'gandalf-thread)) 100)))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-folding ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "src/main.go")
+            (let ((line (save-excursion (forward-line 2) (point))))
+              (should-not (invisible-p line))
+              (gandalf-toggle-section)
+              (should (invisible-p line))
+              (should (member "file:src/main.go" gandalf--folded))
+              ;; Fold state survives a re-render.
+              (gandalf--render)
+              (goto-char (point-min))
+              (search-forward "src/main.go")
+              (should (invisible-p (save-excursion (forward-line 2) (point))))
+              (gandalf-toggle-section)
+              (should-not (invisible-p (save-excursion (forward-line 2) (point))))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-comment-target ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "+import (")
+            (let ((t1 (gandalf--comment-target (point) (point))))
+              (should (equal (plist-get t1 :path) "src/main.go"))
+              (should (equal (plist-get t1 :line) 2))
+              (should (equal (plist-get t1 :side) "RIGHT"))
+              (should (null (plist-get t1 :start-line)))
+              (should (equal (plist-get t1 :suggestion) "import (")))
+            (let* ((beg (point))
+                   (end (progn (forward-line 2) (point)))
+                   (t2 (gandalf--comment-target beg end)))
+              (should (equal (plist-get t2 :start-line) 2))
+              (should (equal (plist-get t2 :line) 4))
+              (should (equal (plist-get t2 :suggestion) "import (\n\t\"fmt\"\n)")))
+            (goto-char (point-min))
+            (search-forward "-import \"fmt\"")
+            (let ((t3 (gandalf--comment-target (point) (point))))
+              (should (equal (plist-get t3 :side) "LEFT"))
+              (should (equal (plist-get t3 :line) 2))
+              (should (null (plist-get t3 :suggestion))))
+            (goto-char (point-min))
+            (should-error (gandalf--comment-target (point) (point)) :type 'user-error))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-post-comment ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "+import (")
+            (save-window-excursion
+              (gandalf-comment (point) (point))
+              (insert "Nice")
+              (gandalf-compose-send))
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (string-match-p "POST repos/acme/widgets/pulls/42/comments" c))
+                                 (gandalf-test--calls))))
+            (let ((call (cl-find-if (lambda (c) (string-match-p "POST" c)) (gandalf-test--calls))))
+              (should (string-match-p "\"body\":\"Nice\"" call))
+              (should (string-match-p "\"line\":2" call))
+              (should (string-match-p "\"side\":\"RIGHT\"" call))
+              (should (string-match-p "\"commit_id\":\"abc123\"" call))
+              (should-not (string-match-p "start_line" call))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-submit-review ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (save-window-excursion
+              (gandalf-submit-review "request-changes")
+              (insert "Needs work")
+              (gandalf-compose-send))
+            (gandalf-test--wait
+             (lambda () (member "pr review 42 --request-changes --body-file - <Needs work>"
+                                (gandalf-test--calls))))
+            ;; An approval may be empty, and then sends no body.
+            (save-window-excursion
+              (gandalf-submit-review "approve")
+              (gandalf-compose-send))
+            (gandalf-test--wait
+             (lambda () (member "pr review 42 --approve <>" (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-request-review ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (gandalf-request-review '("@copilot" " bob " ""))
+            (gandalf-test--wait
+             (lambda () (member "pr edit 42 --add-reviewer @copilot,bob <>"
+                                (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-apply-suggestion-commit ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Please use a constant")
+            (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+              (gandalf-apply-suggestion 'commit))
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (string-prefix-p "api -X PUT" c))
+                                 (gandalf-test--calls))))
+            (let* ((call (cl-find-if (lambda (c) (string-prefix-p "api -X PUT" c))
+                                     (gandalf-test--calls)))
+                   (json (json-parse-string (substring call (1+ (string-search "<" call)) -1)
+                                            :object-type 'alist)))
+              (should (string-match-p "repos/carol/fork/contents/src/main.go" call))
+              (should (equal (alist-get 'branch json) "fix-imports"))
+              (should (equal (alist-get 'sha json) "filesha"))
+              (should (equal (decode-coding-string
+                              (base64-decode-string (alist-get 'content json)) 'utf-8)
+                             "package main\n\nimport (\n\t\"fmt\"\n)\n\nfunc main() {\n\tfmt.Println(\"a\")\n\tfmt.Println(msg)\n}\n"))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-apply-suggestion-local ()
+  (gandalf-test--with-fake-gh
+    (let* ((root (make-temp-file "gandalf-repo" t))
+           (file (expand-file-name "src/main.go" root)))
+      (let ((default-directory root))
+        (call-process "git" nil nil nil "init" "-q")
+        (call-process "git" nil nil nil "remote" "add" "origin"
+                      "git@github.example.com:acme/widgets.git"))
+      (make-directory (expand-file-name "src" root))
+      (with-temp-file file
+        (insert "package main\n\nfunc main() {\n\tfmt.Println(\"a\")\n\tfmt.Println(\"c\")\n}\n"))
+      (let ((buf (save-window-excursion (gandalf-view-pr gandalf-test--url root) (current-buffer))))
+        (gandalf-test--wait (lambda () (buffer-local-value 'gandalf--pr buf)))
+        (unwind-protect
+            (with-current-buffer buf
+              (goto-char (point-min))
+              (search-forward "Please use a constant")
+              (save-window-excursion (gandalf-apply-suggestion 'local))
+              (with-current-buffer (get-file-buffer file)
+                (should (equal (buffer-string)
+                               "package main\n\nfunc main() {\n\tfmt.Println(\"a\")\n\tfmt.Println(msg)\n}\n"))
+                (set-buffer-modified-p nil)
+                (kill-buffer)))
+          (kill-buffer buf)
+          (delete-directory root t))))))
+
+(ert-deftest gandalf-test-agent-review ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (save-window-excursion
+              (gandalf-agent-review "printf 'LGTM: '; grep -c 'diff --git'"))
+            (let ((agent (get-buffer "*gandalf-agent: acme/widgets#42*")))
+              (should agent)
+              (with-current-buffer agent
+                (gandalf-test--wait (lambda () gandalf--agent-output-end))
+                (should (equal (buffer-substring-no-properties gandalf--agent-output-start
+                                                               gandalf--agent-output-end)
+                               "LGTM: 2\n"))
+                (save-window-excursion
+                  (gandalf-agent-post)
+                  (with-current-buffer (window-buffer)
+                    (should (equal (buffer-string) "LGTM: 2"))
+                    (gandalf-compose-send))))
+              (gandalf-test--wait
+               (lambda () (member "pr comment 42 --body-file - <LGTM: 2>" (gandalf-test--calls))))
+              (kill-buffer agent)))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-list-prs ()
+  "Lists authored and assigned PRs from anywhere, merging duplicates."
+  (gandalf-test--with-fake-gh
+    (let ((default-directory temporary-file-directory)
+          (gandalf-default-search "org:acme"))
+      (let ((buf (save-window-excursion (gandalf-list-prs) (current-buffer))))
+        (unwind-protect
+            (with-current-buffer buf
+              (gandalf-test--wait (lambda () tabulated-list-entries))
+              (should (equal (sort (mapcar #'car tabulated-list-entries) #'string<)
+                             '("https://github.example.com/acme/widgets/pull/42"
+                               "https://github.example.com/acme/widgets/pull/7"
+                               "https://github.example.com/other/thing/pull/3")))
+              (let ((e (assoc gandalf-test--url tabulated-list-entries)))
+                (should (equal (aref (cadr e) 0) "acme/widgets"))
+                (should (equal (aref (cadr e) 4) "created, assigned")))
+              (should (string-match-p "\\[draft\\] WIP" (buffer-string)))
+              (should (cl-some (lambda (c) (string-match-p "search prs --author=@me .*--state=open org:acme" c))
+                               (gandalf-test--calls)))
+              (should (cl-some (lambda (c) (string-match-p "search prs --assignee=@me" c))
+                               (gandalf-test--calls)))
+              ;; RET opens the PR from its URL.
+              (goto-char (point-min))
+              (while (not (equal (tabulated-list-get-id) gandalf-test--url))
+                (forward-line 1))
+              (let ((pr (save-window-excursion (gandalf-list-view-pr) (current-buffer))))
+                (gandalf-test--wait (lambda () (buffer-local-value 'gandalf--pr pr)))
+                (should (equal (buffer-name pr) "*gandalf: acme/widgets#42*"))
+                (kill-buffer pr)))
+          (kill-buffer buf))))))
+
+(ert-deftest gandalf-test-list-state-args ()
+  (with-temp-buffer
+    (setq gandalf--state "merged")
+    (should (equal (gandalf--list-state-args) '("--merged")))
+    (setq gandalf--state "closed")
+    (should (equal (gandalf--list-state-args) '("--state=closed" "--merged=false")))
+    (setq gandalf--state "all")
+    (should (null (gandalf--list-state-args)))))
+
+(ert-deftest gandalf-test-parse-pr-url ()
+  (should (equal (gandalf--parse-pr-url "https://github.com/acme/widgets/pull/42")
+                 '("github.com" "acme/widgets" 42)))
+  (should (equal (gandalf--parse-pr-url " https://ghe.example.com/a/b/pull/7/files#diff-1 ")
+                 '("ghe.example.com" "a/b" 7)))
+  (should (equal (gandalf--parse-pr-url "https://github.com/a/b/pulls/9") '("github.com" "a/b" 9)))
+  (should (equal (gandalf--parse-pr-url "acme/widgets#42") '(nil "acme/widgets" 42)))
+  (should (null (gandalf--parse-pr-url "https://github.com/acme/widgets/issues/42")))
+  (should (null (gandalf--parse-pr-url "42")))
+  (should (null (gandalf--parse-pr-url nil))))
+
+(ert-deftest gandalf-test-view-pr-targets-repo ()
+  "Every gh call for a PR names its host and repository explicitly."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (progn
+            (should (equal (buffer-local-value 'gandalf--host buf) "github.example.com"))
+            (should (equal (buffer-local-value 'gandalf--repo buf) "acme/widgets"))
+            (should (cl-some (lambda (c) (string-match-p "pulls/42/comments.*--hostname github.example.com" c))
+                             (gandalf-test--calls))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-log-buffer ()
+  "gh commands, their stderr and messages are written to *gandalf*."
+  (gandalf-test--with-fake-gh
+    (when (get-buffer gandalf-log-buffer) (kill-buffer gandalf-log-buffer))
+    (let (err)
+      (gandalf--gh '("fail") :errback (lambda (m) (setq err m)))
+      (gandalf-test--wait (lambda () err))
+      (gandalf--message "hello %s" "log")
+      (with-current-buffer gandalf-log-buffer
+        (should (derived-mode-p 'gandalf-log-mode))
+        (should (string-match-p "\\$ .*fake-gh fail" (buffer-string)))
+        (should (string-match-p "exit 1: fail .*\n.*something went wrong" (buffer-string)))
+        (should (string-match-p "hello log" (buffer-string)))))))
+
+(ert-deftest gandalf-test-shell-quote ()
+  (should (equal (gandalf--shell-quote "--author=@me") "--author=@me"))
+  (should (equal (gandalf--shell-quote "repos/a/b/pulls/1/comments?per_page=100")
+                 "repos/a/b/pulls/1/comments?per_page=100"))
+  (should (equal (gandalf--shell-quote "a b") (shell-quote-argument "a b")))
+  (should (equal (gandalf--shell-quote "it's") (shell-quote-argument "it's"))))
+
+(ert-deftest gandalf-test-repo-root-needs-matching-checkout ()
+  (with-temp-buffer
+    (setq gandalf--dir temporary-file-directory
+          gandalf--repo "acme/widgets")
+    (should-error (gandalf--repo-root) :type 'user-error)))
+
+(ert-deftest gandalf-test-fold-blocks ()
+  "Threads, reviews and comments fold individually with TAB."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (dolist (case '(("alice 2d ago" "Please use a constant" "thread:100")
+                            ("alice commented" "A few remarks." "review:")
+                            ("bob 2d ago" "Thanks!" "comment:bob:")))
+              (pcase-let ((`(,heading ,body ,key) case))
+                (goto-char (point-min))
+                (search-forward heading)
+                (let ((pos (save-excursion (search-forward body) (point))))
+                  (should-not (invisible-p pos))
+                  (gandalf-toggle-section)
+                  (should (invisible-p pos))
+                  (should (cl-some (lambda (k) (string-prefix-p key k)) gandalf--folded))
+                  ;; The heading stays visible.
+                  (should-not (invisible-p (point)))
+                  (gandalf--render)
+                  (should (invisible-p (save-excursion (goto-char (point-min))
+                                                       (search-forward body) (point))))
+                  (goto-char (point-min))
+                  (search-forward heading)
+                  (gandalf-toggle-section)
+                  (should-not (invisible-p (save-excursion (search-forward body) (point))))))))
+        (kill-buffer buf)))))
+
+;;;; Markdown
+
+(ert-deftest gandalf-test-render-html ()
+  (let ((out (gandalf--render-html
+              (concat "<p>Hi <strong>bold</strong> <code>x</code></p>"
+                      "<p><a href=\"https://example.com\">link</a></p>"
+                      "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>"))))
+    (should-not (string-match-p "<\\|\\*\\*" out))
+    (should (string-match-p "Hi bold x" out))
+    (let ((pos (string-search "link" out)))
+      (should (equal (get-text-property pos 'shr-url out) "https://example.com"))
+      (should (eq (get-text-property pos 'keymap out) gandalf-link-map)))
+    (should (string-match-p "a.*b" out))
+    (should (string-match-p "1.*2" out))))
+
+(ert-deftest gandalf-test-render-html-code ()
+  (let ((out (gandalf--render-html
+              (concat "<div class=\"highlight highlight-source-emacs-lisp\">"
+                      "<pre class=\"notranslate\">(defun foo () \"doc\")</pre></div>"
+                      "<pre lang=\"suggestion\"><code>x := 1\n</code></pre>"
+                      "<ul><li><input type=\"checkbox\" checked> done</li>"
+                      "<li><input type=\"checkbox\"> todo</li></ul>"))))
+    (should (memq 'font-lock-keyword-face (ensure-list (get-text-property 1 'face out))))
+    (should (string-match-p "Suggested change:\nx := 1" out))
+    (should (memq 'gandalf-suggestion
+                  (ensure-list (get-text-property (string-search "x := 1" out) 'face out))))
+    (should (string-match-p "☑ done" out))
+    (should (string-match-p "☐ todo" out))))
+
+(ert-deftest gandalf-test-markdown-fallback ()
+  (let ((gandalf--html nil))
+    (should (equal (gandalf--markdown "plain **text**\r\n") "plain **text**")))
+  (let ((gandalf--html (gandalf--html-table '(((body . "a *b*") (body_html . "<p>a <em>b</em></p>"))))))
+    (should (equal (substring-no-properties (gandalf--markdown "a *b*\n")) "a b"))
+    (let ((gandalf-render-markdown nil))
+      (should (equal (gandalf--markdown "a *b*") "a *b*")))))
+
+(ert-deftest gandalf-test-view-pr-renders-markdown ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-match-p "This PR fixes the imports\\." text))
+              (should (string-match-p "See the docs\\." text))
+              (should (string-match-p "☑ done" text))
+              (should (string-match-p "▸ Details" text))
+              (should (string-match-p "Thanks!" text))
+              (should (string-match-p "Suggested change:\n\tfmt.Println(msg)" text))
+              (should-not (string-match-p "<p>\\|<strong>\\|```" text)))
+            (goto-char (point-min))
+            (search-forward "the docs")
+            (should (equal (get-text-property (1- (point)) 'shr-url) "https://example.com/doc"))
+            (should (cl-some (lambda (c) (string-match-p "pulls/42/comments.*full\\+json" c))
+                             (gandalf-test--calls))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-markdown-optional ()
+  "The PR still renders, from raw markdown, if the HTML cannot be fetched."
+  (gandalf-test--with-fake-gh
+    (let ((process-environment (cons "FAKE_GH_NO_HTML=1" process-environment)))
+      (let ((buf (gandalf-test--open-pr)))
+        (unwind-protect
+            (with-current-buffer buf
+              (should (string-match-p "This PR fixes the imports\\.\n" (buffer-string)))
+              (should (string-match-p "Thanks!" (buffer-string))))
+          (kill-buffer buf))))))
+
+;;;; Resolving threads
+
+(ert-deftest gandalf-test-thread-table ()
+  (let ((table (gandalf--thread-table
+                (list (gandalf--parse-json
+                       "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"id\":\"T1\",\"isResolved\":true,\"comments\":{\"nodes\":[{\"databaseId\":5}]}}]}}}}}")
+                      (gandalf--parse-json
+                       "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"id\":\"T2\",\"comments\":{\"nodes\":[{\"databaseId\":6}]}}]}}}}}")))))
+    (should (equal (alist-get 'id (gethash 5 table)) "T1"))
+    (should (equal (alist-get 'id (gethash 6 table)) "T2")))
+  (should-error (gandalf--thread-table '(((errors ((message . "bad")))))) :type 'error))
+
+(ert-deftest gandalf-test-resolve-links ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            ;; The open thread has [Resolve] after [Reply].
+            (goto-char (point-min))
+            (search-forward "Please use a constant")
+            (should (search-forward "[Reply] [Resolve]" nil t))
+            ;; The resolved thread is marked, folded and offers [Unresolve].
+            (goto-char (point-min))
+            (search-forward "Outdated comments")
+            (search-forward "bob")
+            (should (looking-at-p ".*✓ resolved by carol"))
+            (should (invisible-p (save-excursion (search-forward "Old remark") (point))))
+            (should (member "thread:102" gandalf--folded))
+            (gandalf-toggle-section)
+            (should-not (invisible-p (save-excursion (search-forward "Old remark") (point))))
+            (should (search-forward "[Unresolve]" nil t))
+            ;; An unfolded resolved thread stays open after a refresh.
+            (gandalf--render)
+            (should-not (invisible-p (save-excursion (goto-char (point-min))
+                                                     (search-forward "Old remark") (point)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-resolve-thread ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Please use a constant")
+            (search-forward "[Resolve]")
+            (push-button (match-beginning 0))
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (and (string-match-p "graphql" c)
+                                                  (string-match-p "resolveReviewThread" c)
+                                                  (string-match-p "id=PRRT_open" c)
+                                                  (not (string-match-p "unresolve" c))))
+                                 (gandalf-test--calls))))
+            (goto-char (point-min))
+            (search-forward "Old remark")
+            (gandalf-toggle-resolved)
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (and (string-match-p "unresolveReviewThread" c)
+                                                  (string-match-p "id=PRRT_done" c)))
+                                 (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-resolve-optional ()
+  "The PR renders without resolve links if thread data cannot be fetched."
+  (gandalf-test--with-fake-gh
+    (let ((process-environment (cons "FAKE_GH_NO_GRAPHQL=1" process-environment)))
+      (let ((buf (gandalf-test--open-pr)))
+        (unwind-protect
+            (with-current-buffer buf
+              (should (string-match-p "Please use a constant" (buffer-string)))
+              (should-not (string-match-p "\\[Resolve\\]\\|\\[Unresolve\\]" (buffer-string)))
+              (goto-char (point-min))
+              (search-forward "Please use a constant")
+              (should-error (gandalf-toggle-resolved) :type 'user-error))
+          (kill-buffer buf))))))
+
+;;;; Syntax highlighting
+
+(ert-deftest gandalf-test-mode-for-path ()
+  (should (eq (gandalf--mode-for-path "lisp/foo.el") 'emacs-lisp-mode))
+  (should (eq (gandalf--mode-for-path "lisp/foo.el.gz") 'emacs-lisp-mode))
+  (should (eq (gandalf--mode-for-path "src/x.c") 'c-mode))
+  (should (null (gandalf--mode-for-path "no-extension-here"))))
+
+(ert-deftest gandalf-test-fontify-lines ()
+  (let ((lines (gandalf--fontify-lines '("(defun foo ()" "  \"doc\")" "") 'emacs-lisp-mode)))
+    (should (equal (mapcar #'substring-no-properties lines) '("(defun foo ()" "  \"doc\")" "")))
+    (should (eq (get-text-property 1 'face (car lines)) 'font-lock-keyword-face))
+    (should (eq (get-text-property 3 'face (cadr lines)) 'font-lock-doc-face))))
+
+(ert-deftest gandalf-test-highlight-file ()
+  "Old and new sides are fontified separately; line data is kept."
+  (let* ((f (car (gandalf--parse-diff
+                  (concat "diff --git a/x.el b/x.el\n--- a/x.el\n+++ b/x.el\n"
+                          "@@ -1,2 +1,2 @@\n (defun a ()\n-  \"old\")\n+  (message \"new\"))\n"))))
+         (lines (gandalf--highlight-file f)))
+    (should (equal (mapcar (lambda (l) (list (car l) (substring-no-properties (cadr l))
+                                             (nth 2 l) (nth 3 l)))
+                           lines)
+                   (mapcar (lambda (l) (list (car l) (cadr l) (nth 2 l) (nth 3 l)))
+                           (gandalf--file-lines f))))
+    ;; "old" is a docstring on the old side; "new" a plain string on the new.
+    (should (eq (get-text-property 3 'face (cadr (nth 2 lines))) 'font-lock-doc-face))
+    (should (eq (get-text-property 12 'face (cadr (nth 3 lines))) 'font-lock-string-face))
+    (let ((gandalf-syntax-highlighting nil))
+      (should (equal (gandalf--highlight-file f) (gandalf--file-lines f))))))
+
+(ert-deftest gandalf-test-diff-keeps-syntax-faces ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "+# Widgets")
+            (let ((face (get-text-property (- (point) 7) 'face)))
+              (should (memq 'gandalf-diff-added (ensure-list face))))
+            (should (equal (get-text-property (line-beginning-position) 'gandalf-text)
+                           "# Widgets")))
+        (kill-buffer buf)))))
+
+;;;; Reply and comment links
+
+(defun gandalf-test--push-button (label)
+  "Move to the next button labelled LABEL and press it."
+  (should (search-forward (concat "[" label "]") nil t))
+  (push-button (match-beginning 0)))
+
+(ert-deftest gandalf-test-reply-button ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Please use a constant")
+            (save-window-excursion
+              (gandalf-test--push-button "Reply")
+              (with-current-buffer (window-buffer)
+                (should gandalf-compose-mode)
+                (should (eq (key-binding (kbd "C-c C-c")) #'gandalf-compose-send))
+                (should (eq (key-binding (kbd "C-c C-k")) #'gandalf-compose-cancel))
+                (insert "Done")
+                (gandalf-compose-send)))
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (string-match-p "pulls/42/comments/100/replies.*\"body\":\"Done\"" c))
+                                 (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-compose-cancel ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (save-window-excursion
+              (gandalf-test--push-button "Add comment")
+              (let ((compose (window-buffer)))
+                (with-current-buffer compose
+                  (insert "never mind")
+                  (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+                    (gandalf-compose-cancel)))
+                (should-not (buffer-live-p compose))))
+            (should-not (cl-some (lambda (c) (string-prefix-p "pr comment" c))
+                                 (gandalf-test--calls))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-conversation-quote-reply ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Conversation")
+            (save-window-excursion
+              (gandalf-test--push-button "Reply")
+              (with-current-buffer (window-buffer)
+                (should (equal (buffer-string) "> @bob wrote:\n> Thanks!\n\n"))
+                (insert "You're welcome")
+                (gandalf-compose-send)))
+            ;; The body spans several lines, so read the raw log.
+            (gandalf-test--wait
+             (lambda () (string-search "pr comment 42 --body-file - <> @bob wrote:\n> Thanks!\n\nYou're welcome>"
+                                       (with-temp-buffer
+                                         (insert-file-contents gandalf-test--log)
+                                         (buffer-string))))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-comment-on-file ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "README.md")
+            (save-window-excursion
+              (gandalf-test--push-button "Comment on file")
+              (with-current-buffer (window-buffer)
+                (insert "Add more")
+                (gandalf-compose-send)))
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (string-match-p "POST repos/acme/widgets/pulls/42/comments" c))
+                                 (gandalf-test--calls))))
+            (let ((call (cl-find-if (lambda (c) (string-match-p "POST" c)) (gandalf-test--calls))))
+              (should (string-match-p "\"path\":\"README.md\"" call))
+              (should (string-match-p "\"subject_type\":\"file\"" call))
+              (should-not (string-match-p "\"line\"" call))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-file-level-thread-placement ()
+  (let ((gandalf--files (gandalf--parse-diff "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n")))
+    (with-temp-buffer
+      (let ((unplaced (gandalf--insert-files
+                       (gandalf--threads '(((id . 1) (path . "a.txt") (subject_type . "file")
+                                            (body . "whole file") (user (login . "eve"))))))))
+        (should (null unplaced))
+        (goto-char (point-min))
+        (search-forward "whole file")
+        (should (< (point) (progn (search-forward "+y") (point))))))))
+
+(provide 'gandalf_test)
+;;; gandalf_test.el ends here
