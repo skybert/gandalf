@@ -22,8 +22,11 @@ Each reviewer comment, there is a link to resolve that comment
 The code diffs are rendered using standard Emacs syntax highligting.
 
 # Logging
+
 All output from `gandalf` is written two a buffer `*gandalf*`, for
-instance, all `gh` commands that it executes are printed here.
+instance, all `gh` commands that it executes are printed here. These
+can be copied and pasted into your shell if you want to run thees
+manually.
 
 # Gandalf commands
 
@@ -52,7 +55,8 @@ correct branch.
 
 # Installation
 
-Load `gandalf.el` and be sure [gh]() is set up correctly, see its upstream doc.
+Load `gandalf.el` and be sure [gh](https://cli.github.com/) is set up
+correctly, see its upstream doc.
 
 # Tests
 
@@ -60,6 +64,21 @@ Unit tests for `gandalf.el` lives in `gandalf_test.el` and are run with:
 
 ```text
 $ make test
+```
+
+# Fast navigation
+
+Blistering fast navigation: hit `n` and `p` to jump to the next and
+previous section. If you're inside code diff, the shortcuts take you
+to the next and previous hunk.
+
+# Debugging Gandalf
+
+Gandalf will produce more verbose logs, helping you debugging
+connectivity issues if you enable this:
+
+```lisp
+(setq gandalf-debug t)
 ```
 
 # Author

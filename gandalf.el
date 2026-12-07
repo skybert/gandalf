@@ -40,6 +40,8 @@
 ;;
 ;; In a pull request buffer, press `?' for all commands.  The main ones:
 ;;
+;;   n/p move to the next/previous section heading, file or diff hunk
+;;   TAB fold or unfold the section at point
 ;;   c   comment on the diff line at point (or the active region),
 ;;       or on the whole file when on a file heading
 ;;   r   reply to the comment thread at point
@@ -75,6 +77,7 @@
 (require 'url-util)
 (require 'shr)
 (require 'dom)
+(require 'ansi-color)
 
 ;;;; Customization
 
@@ -82,6 +85,11 @@
   "Review GitHub pull requests."
   :group 'tools
   :prefix "gandalf-")
+
+(defcustom gandalf-debug nil
+  "Non-nil means also log each gh command when it starts.
+Normally only finished commands are written to the log buffer."
+  :type 'boolean)
 
 (defcustom gandalf-gh-program "gh"
   "The gh executable."
@@ -206,10 +214,14 @@ diff.  Be concise.  Here is the pull request:\n"
   "Major mode for the gandalf log buffer."
   (setq-local truncate-lines nil))
 
-(defun gandalf--log (fmt &rest args)
-  "Append a line built from FMT and ARGS to the `gandalf-log-buffer'."
-  (let ((text (apply #'format fmt args))
-        (buf (get-buffer-create gandalf-log-buffer)))
+(defun gandalf--log-insert (text &optional marker)
+  "Append TEXT as an entry to the `gandalf-log-buffer'.
+The time, followed by MARKER if non-nil, is shown before the entry
+as a display-only prefix, so copying the entry gives just TEXT."
+  (let* ((buf (get-buffer-create gandalf-log-buffer))
+         (head (concat (format-time-string "%H:%M:%S ") marker))
+         (prefix (propertize head 'face 'gandalf-hint))
+         (indent (make-string (string-width head) ?\s)))
     (with-current-buffer buf
       (unless (derived-mode-p 'gandalf-log-mode)
         (gandalf-log-mode))
@@ -219,12 +231,24 @@ diff.  Be concise.  Here is the pull request:\n"
                                           (get-buffer-window-list buf nil t))))
         (save-excursion
           (goto-char end)
-          (insert (propertize (format-time-string "%H:%M:%S ") 'face 'gandalf-hint)
-                  text
-                  (if (string-suffix-p "\n" text) "" "\n")))
+          (insert text (if (string-suffix-p "\n" text) "" "\n"))
+          (put-text-property end (point) 'line-prefix indent)
+          (put-text-property end (point) 'wrap-prefix indent)
+          (put-text-property end (save-excursion (goto-char end) (line-end-position))
+                             'line-prefix prefix))
         (dolist (w followers)
           (set-window-point w (point-max)))))
     text))
+
+(defun gandalf--log (fmt &rest args)
+  "Append a line built from FMT and ARGS to the `gandalf-log-buffer'."
+  (gandalf--log-insert (apply #'format fmt args)))
+
+(defun gandalf--log-command (command &optional env input)
+  "Log COMMAND, a list of program and arguments, as a runnable shell command.
+ENV is a list of VAR=VALUE entries it runs with, and INPUT what it
+reads from standard input."
+  (gandalf--log-insert (gandalf--command-line command env input) "$ "))
 
 (defun gandalf--message (fmt &rest args)
   "Log a message built from FMT and ARGS and show it in the echo area."
@@ -248,10 +272,25 @@ diff.  Be concise.  Here is the pull request:\n"
 ;;;; Running gh asynchronously
 
 (defun gandalf--shell-quote (arg)
-  "Quote ARG for a shell only if it needs it, keeping logs readable."
-  (if (string-match-p "\\`[[:alnum:]_@%+=:,./{}?-]+\\'" arg)
+  "Quote ARG for a POSIX shell or zsh only if it needs it.
+Single quotes are used, so the result stays readable and can be
+pasted into a terminal."
+  (if (string-match-p "\\`[[:alnum:]_@%+:,./-][[:alnum:]_@%+=:,./-]*\\'" arg)
       arg
-    (shell-quote-argument arg)))
+    (concat "'" (string-replace "'" "'\\''" arg) "'")))
+
+(defun gandalf--command-line (command &optional env input)
+  "Return a shell command line running COMMAND, a list of strings.
+ENV is a list of VAR=VALUE entries to set and INPUT, if non-nil, is
+piped to its standard input."
+  (concat (if input (format "printf %%s %s | " (gandalf--shell-quote input)) "")
+          (mapconcat (lambda (e)
+                       (let ((i (string-search "=" e)))
+                         (concat (substring e 0 (1+ i))
+                                 (gandalf--shell-quote (substring e (1+ i))))))
+                     env " ")
+          (if env " " "")
+          (mapconcat #'gandalf--shell-quote command " ")))
 
 (defmacro gandalf--with-live-buffer (buffer &rest body)
   "Run BODY in BUFFER if it is still live."
@@ -328,11 +367,15 @@ error are written to the `gandalf-log-buffer'."
                                (string-trim (buffer-string)))))
                  (kill-buffer out)
                  (kill-buffer err)
-                 (gandalf--log "%s %s (%.1fs)%s"
-                               (if ok "ok" (format "exit %s:" (process-exit-status p)))
-                               (string-join (seq-take args (if (equal (car args) "api") 4 3)) " ")
-                               (- (float-time) start)
-                               (if (string-empty-p stderr) "" (concat "\n" stderr)))
+                 ;; The status goes in the display-only prefix, so the
+                 ;; entry copies as the complete command.
+                 (gandalf--log-insert
+                  (gandalf--command-line command env input)
+                  (format "%s (%.1fs) $ "
+                          (if ok "ok" (format "exit %s" (process-exit-status p)))
+                          (- (float-time) start)))
+                 (unless (string-empty-p stderr)
+                   (gandalf--log-insert stderr "│ "))
                  (condition-case-unless-debug e
                      (cond
                       ((not ok)
@@ -345,10 +388,8 @@ error are written to the `gandalf-log-buffer'."
                        (funcall callback
                                 (if json (gandalf--parse-json stdout) stdout))))
                    (error (funcall errback (error-message-string e))))))))))
-    (gandalf--log "$ %s%s%s"
-                  (if env (concat (string-join env " ") " ") "")
-                  (mapconcat #'gandalf--shell-quote command " ")
-                  (if input (format " < (%d chars)" (length input)) ""))
+    (when gandalf-debug
+      (gandalf--log-command command env input))
     (set-process-sentinel (get-buffer-process err) #'ignore)
     (when input
       (process-send-string proc input))
@@ -905,11 +946,11 @@ viewerCanUnresolve and resolvedBy.")
 (defvar-keymap gandalf-pr-mode-map
   :doc "Keymap for `gandalf-pr-mode'."
   "TAB" #'gandalf-toggle-section
-  "n" #'gandalf-next-file
-  "p" #'gandalf-previous-file
+  "n" #'gandalf-next-section
+  "p" #'gandalf-previous-section
   "M-n" #'gandalf-next-thread
   "M-p" #'gandalf-previous-thread
-  "RET" #'gandalf-visit-file
+  "RET" #'gandalf-visit
   "c" #'gandalf-comment
   "r" #'gandalf-reply
   "C" #'gandalf-conversation-comment
@@ -1275,6 +1316,7 @@ HEADING is inserted on its own line and BODY-FN is called to insert
 the body.  Folded state is kept in `gandalf--folded'."
   (let ((hstart (point)))
     (insert heading "\n")
+    (put-text-property hstart (1+ hstart) 'gandalf-stop t)
     (let ((bstart (point)))
       (funcall body-fn)
       (gandalf--make-foldable key hstart bstart (point)))))
@@ -1323,6 +1365,7 @@ BODY-FN the rest."
                              (gandalf--markdown .body))
                            "  ")))
       (insert "\n")
+      (gandalf--insert-checks .statusCheckRollup)
       (gandalf--insert-reviews .reviews)
       (gandalf--insert-conversation .comments)
       (let ((unplaced (gandalf--insert-files (gandalf--threads gandalf--comments))))
@@ -1367,14 +1410,11 @@ BODY-FN the rest."
   (when rollup
     (let ((passed 0) (failed 0) (pending 0) (skipped 0))
       (dolist (c rollup)
-        (let-alist c
-          (pcase (or .conclusion .state)
-            ("SUCCESS" (cl-incf passed))
-            ((or "FAILURE" "ERROR" "TIMED_OUT" "CANCELLED" "ACTION_REQUIRED"
-                 "STARTUP_FAILURE")
-             (cl-incf failed))
-            ((or "NEUTRAL" "SKIPPED" "STALE") (cl-incf skipped))
-            (_ (cl-incf pending)))))
+        (pcase (gandalf--check-state c)
+          ('passed (cl-incf passed))
+          ('failed (cl-incf failed))
+          ('skipped (cl-incf skipped))
+          (_ (cl-incf pending))))
       (string-join
        (delq nil
              (list (and (> failed 0) (propertize (format "%d failed" failed) 'face 'gandalf-bad))
@@ -1382,6 +1422,229 @@ BODY-FN the rest."
                    (and (> passed 0) (propertize (format "%d passed" passed) 'face 'gandalf-good))
                    (and (> skipped 0) (format "%d skipped" skipped))))
        ", "))))
+
+(defun gandalf--check-state (check)
+  "Return the outcome of CHECK: `failed', `pending', `passed' or `skipped'."
+  (let-alist check
+    (pcase (or .conclusion .state)
+      ("SUCCESS" 'passed)
+      ((or "FAILURE" "ERROR" "TIMED_OUT" "CANCELLED" "ACTION_REQUIRED" "STARTUP_FAILURE")
+       'failed)
+      ((or "NEUTRAL" "SKIPPED" "STALE") 'skipped)
+      (_ 'pending))))
+
+(defun gandalf--check-name (check)
+  "Return the display name of CHECK, a check run or commit status."
+  (let-alist check
+    (cond ((and .workflowName .name (not (equal .workflowName .name)))
+           (format "%s / %s" .workflowName .name))
+          (t (or .name .context "check")))))
+
+(defun gandalf--check-url (check)
+  "Return the web URL of CHECK, if any."
+  (let-alist check (or .detailsUrl .targetUrl)))
+
+(defun gandalf--check-job (url)
+  "Return (HOST OWNER/REPO JOB-ID) if URL is a GitHub Actions job, else nil."
+  (when (and url (string-match
+                  "\\`https?://\\([^/]+\\)/\\([^/]+/[^/]+\\)/actions/runs/[0-9]+/jobs?/\\([0-9]+\\)"
+                  url))
+    (list (match-string 1 url) (match-string 2 url) (match-string 3 url))))
+
+(defun gandalf--check-duration (check)
+  "Return how long CHECK ran as a short string, or nil."
+  (let-alist check
+    (when (and .startedAt .completedAt)
+      (let ((secs (ignore-errors
+                    (round (float-time (time-subtract (date-to-time .completedAt)
+                                                      (date-to-time .startedAt)))))))
+        (when (and secs (>= secs 0))
+          (if (< secs 60) (format "%ds" secs) (format "%dm%02ds" (/ secs 60) (% secs 60))))))))
+
+(defun gandalf--insert-checks (rollup)
+  "Insert the checks of the status ROLLUP, one line each.
+The section starts folded when no check failed."
+  (when rollup
+    (let ((checks (cl-sort (copy-sequence rollup) #'<
+                           :key (lambda (c) (cl-position (gandalf--check-state c)
+                                                         '(failed pending passed skipped))))))
+      (unless (or (memq 'failed (mapcar #'gandalf--check-state checks))
+                  (member "checks" gandalf--unfolded))
+        (cl-pushnew "checks" gandalf--folded :test #'equal))
+      (gandalf--section
+       "checks"
+       (concat (propertize (format "Checks (%d)" (length checks)) 'face 'gandalf-heading)
+               " " (gandalf--checks-summary checks))
+       (lambda ()
+         (dolist (c checks)
+           (let* ((start (point))
+                  (state (gandalf--check-state c))
+                  (url (gandalf--check-url c))
+                  (duration (gandalf--check-duration c)))
+             (insert "  "
+                     (pcase state
+                       ('passed (propertize "✓" 'face 'gandalf-good))
+                       ('failed (propertize "✗" 'face 'gandalf-bad))
+                       ('pending (propertize "●" 'face 'gandalf-pending))
+                       (_ (propertize "-" 'face 'gandalf-hint)))
+                     " ")
+             (if url
+                 (insert-text-button (gandalf--check-name c)
+                                     'face 'gandalf-button
+                                     'follow-link t
+                                     'help-echo (if (gandalf--check-job url)
+                                                    "Show the console log"
+                                                  (concat "Open " url))
+                                     'action (lambda (_) (gandalf--open-check c)))
+               (insert (gandalf--check-name c)))
+             (insert " " (propertize (concat (gandalf--humanize
+                                              (let-alist c (or .conclusion .state .status)))
+                                             (if duration (concat " in " duration) ""))
+                                     'face 'gandalf-hint)
+                     "\n")
+             (add-text-properties start (point)
+                                  (append (list 'gandalf-check c)
+                                          (and url (list 'gandalf-uri url))))))))
+      (insert "\n"))))
+
+;;;;; Check logs
+
+(defvar-local gandalf--check nil "The check whose log the buffer shows.")
+(defvar-local gandalf--check-job nil "(HOST OWNER/REPO JOB-ID) of the check's job.")
+
+(defvar-keymap gandalf-check-log-mode-map
+  :doc "Keymap for `gandalf-check-log-mode'."
+  "g" #'gandalf-check-log-refresh
+  "o" #'gandalf-check-log-browse
+  "e" #'gandalf-check-log-next-error
+  "E" #'gandalf-check-log-previous-error)
+
+(define-derived-mode gandalf-check-log-mode special-mode "Gandalf-Log"
+  "Major mode showing the console log of a pull request check.
+
+\\{gandalf-check-log-mode-map}"
+  (setq-local revert-buffer-function (lambda (&rest _) (gandalf-check-log-refresh)))
+  (setq-local truncate-lines t))
+
+(defun gandalf--open-check (check)
+  "Show the console log of CHECK, or open it in a browser.
+Logs can be shown for GitHub Actions jobs; other checks are opened
+in a web browser."
+  (let* ((url (gandalf--check-url check))
+         (job (gandalf--check-job url)))
+    (cond
+     (job
+      (let ((buf (get-buffer-create (format "*gandalf-check: %s*" (gandalf--check-name check))))
+            (dir gandalf--dir))
+        (with-current-buffer buf
+          (gandalf-check-log-mode)
+          (setq gandalf--check check
+                gandalf--check-job job
+                gandalf--dir dir)
+          (gandalf-check-log-refresh))
+        (pop-to-buffer buf)))
+     (url (browse-url url))
+     (t (user-error "This check has no link")))))
+
+(defconst gandalf--log-timestamp-regexp
+  "^[0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9]T\\([0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\)[0-9.]*Z "
+  "Regexp matching the timestamp GitHub Actions puts before each log line.")
+
+(defconst gandalf--log-error-regexp "^##\\[error\\]\\|^Error:\\|^error\\b"
+  "Regexp matching error lines in a check log.")
+
+(defun gandalf--format-check-log (text)
+  "Return the Actions log TEXT with shortened timestamps and colors applied.
+Each line's timestamp is shortened to HH:MM:SS (UTC, as GitHub logs
+it) and shown dimmed as a display-only prefix, so copying a line
+gives just its text."
+  (let ((ansi-color-context nil)
+        (blank (propertize "         " 'face 'gandalf-hint)))
+    (with-temp-buffer
+      (insert (string-replace "\r\n" "\n" text))
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((prefix blank))
+          (when (looking-at gandalf--log-timestamp-regexp)
+            (setq prefix (propertize (concat (match-string 1) " ") 'face 'gandalf-hint))
+            (replace-match ""))
+          (put-text-property (line-beginning-position)
+                             (min (point-max) (1+ (line-end-position)))
+                             'line-prefix prefix))
+        (forward-line 1))
+      (goto-char (point-min))
+      (while (re-search-forward "^##\\[group\\]\\(.*\\)$" nil t)
+        (put-text-property (match-beginning 0) (match-end 0) 'face 'gandalf-heading))
+      (ansi-color-apply-on-region (point-min) (point-max))
+      (goto-char (point-min))
+      (while (re-search-forward gandalf--log-error-regexp nil t)
+        (add-face-text-property (line-beginning-position) (line-end-position) 'gandalf-bad))
+      (buffer-string))))
+
+(defun gandalf-check-log-refresh ()
+  "Fetch the console log of the check shown again."
+  (interactive nil gandalf-check-log-mode)
+  (pcase-let ((`(,host ,repo ,id) gandalf--check-job)
+              (buf (current-buffer))
+              (check gandalf--check))
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (propertize (format "%s — loading log…\n" (gandalf--check-name check))
+                          'face 'gandalf-hint)))
+    (setq mode-line-process " loading…")
+    (gandalf--gh (list "api" "-X" "GET" (format "repos/%s/actions/jobs/%s/logs" repo id)
+                       "--hostname" host)
+                 :host host :repo repo
+                 :callback
+                 (lambda (text)
+                   (gandalf--with-live-buffer buf
+                     (let ((inhibit-read-only t))
+                       (erase-buffer)
+                       (insert (propertize (format "%s  %s\n%s\n\n"
+                                                   (gandalf--check-name check)
+                                                   (gandalf--humanize
+                                                    (let-alist check (or .conclusion .status)))
+                                                   (gandalf--check-url check))
+                                           'face 'gandalf-hint)
+                               (gandalf--format-check-log text))
+                       (setq mode-line-process nil)
+                       ;; Start at the first error, which is usually why one looks.
+                       (goto-char (point-min))
+                       (if (re-search-forward gandalf--log-error-regexp nil t)
+                           (beginning-of-line)
+                         (goto-char (point-min))))))
+                 :errback
+                 (lambda (msg)
+                   (gandalf--with-live-buffer buf
+                     (let ((inhibit-read-only t))
+                       (erase-buffer)
+                       (insert (propertize (format "Could not fetch the log of %s:\n%s\n\n"
+                                                   (gandalf--check-name check) msg)
+                                           'face 'gandalf-bad)
+                               (substitute-command-keys
+                                "The job may still be running; \\[gandalf-check-log-refresh] retries, \\[gandalf-check-log-browse] opens it in a browser.\n")))
+                     (setq mode-line-process " error"))))))
+
+(defun gandalf-check-log-browse ()
+  "Open the check shown in a web browser."
+  (interactive nil gandalf-check-log-mode)
+  (browse-url (gandalf--check-url gandalf--check)))
+
+(defun gandalf-check-log-next-error ()
+  "Move to the next error line in the log."
+  (interactive nil gandalf-check-log-mode)
+  (end-of-line)
+  (if (re-search-forward gandalf--log-error-regexp nil t)
+      (beginning-of-line)
+    (beginning-of-line)
+    (user-error "No more errors")))
+
+(defun gandalf-check-log-previous-error ()
+  "Move to the previous error line in the log."
+  (interactive nil gandalf-check-log-mode)
+  (beginning-of-line)
+  (unless (re-search-backward gandalf--log-error-regexp nil t)
+    (user-error "No earlier errors")))
 
 (defun gandalf--insert-header ()
   "Insert the pull request title and metadata."
@@ -1573,6 +1836,7 @@ Return the threads that could not be placed."
     (add-text-properties
      start (point)
      (list 'line-prefix (gandalf--gutter old new)
+           'gandalf-stop (eq kind 'hunk)
            'gandalf-path path
            'gandalf-kind kind
            'gandalf-text (substring-no-properties text)
@@ -1734,6 +1998,35 @@ Resolved threads start folded, like on GitHub."
       (message "No %s %s" (if forward "next" "previous")
                (if (eq prop 'gandalf-file-header) "file" "comment")))))
 
+(defun gandalf--stop-p (pos)
+  "Return non-nil if POS starts a visible section heading or diff hunk."
+  (and (get-text-property pos 'gandalf-stop)
+       (not (invisible-p pos))))
+
+(defun gandalf--next-stop (forward)
+  "Move to the next section heading or diff hunk, or previous unless FORWARD.
+Headings and hunks hidden in folded sections are skipped."
+  (let ((pos (save-excursion
+               (if forward (end-of-line) (beginning-of-line))
+               (catch 'found
+                 (while (if forward (not (eobp)) (not (bobp)))
+                   (if forward (forward-line 1) (forward-line -1))
+                   (when (gandalf--stop-p (point))
+                     (throw 'found (point))))))))
+    (if pos
+        (goto-char pos)
+      (message "No %s section or hunk" (if forward "next" "previous")))))
+
+(defun gandalf-next-section ()
+  "Move to the next section heading, file or diff hunk."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--next-stop t))
+
+(defun gandalf-previous-section ()
+  "Move to the previous section heading, file or diff hunk."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--next-stop nil))
+
 (defun gandalf-next-file ()
   "Move to the next file."
   (interactive nil gandalf-pr-mode)
@@ -1773,6 +2066,13 @@ Signal a user error if `gandalf--dir' is not inside one."
                   (abbreviate-file-name (or gandalf--dir default-directory))
                   gandalf--repo))
     root))
+
+(defun gandalf-visit ()
+  "Show the log of the check at point, or visit the file at point."
+  (interactive nil gandalf-pr-mode)
+  (if-let* ((check (get-text-property (point) 'gandalf-check)))
+      (gandalf--open-check check)
+    (gandalf-visit-file)))
 
 (defun gandalf-visit-file ()
   "Visit the file at point in the local working tree."
@@ -2352,7 +2652,10 @@ The output is streamed into a buffer as it arrives."
       (setq gandalf--agent-output-start (point-max-marker)
             gandalf--agent-output-end nil)
       (setq mode-line-process " running…")
-      (gandalf--log "$ %s < (%d chars)" command (length input))
+      (gandalf--log-insert (concat "cd " (gandalf--shell-quote dir) " && "
+                                   (format "printf %%s %s | " (gandalf--shell-quote input))
+                                   command)
+                           "$ ")
       (let ((proc (make-process
                    :name "gandalf-agent"
                    :buffer buf
@@ -2445,8 +2748,8 @@ The output is streamed into a buffer as it arrives."
     ("v" "Request reviewers" gandalf-request-review)
     ("V" "Run local agent" gandalf-agent-review)]
    ["Navigate"
-    ("n" "Next file" gandalf-next-file :transient t)
-    ("p" "Previous file" gandalf-previous-file :transient t)
+    ("n" "Next section/hunk" gandalf-next-section :transient t)
+    ("p" "Previous section/hunk" gandalf-previous-section :transient t)
     ("M-n" "Next comment" gandalf-next-thread :transient t)
     ("M-p" "Previous comment" gandalf-previous-thread :transient t)
     ("TAB" "Fold section" gandalf-toggle-section)]
@@ -2456,7 +2759,7 @@ The output is streamed into a buffer as it arrives."
     ("w" "Copy URI at point" gandalf-copy-uri)
     ("k" "Check out" gandalf-checkout)
     ("$" "Show log" gandalf-show-log)
-    ("RET" "Visit file" gandalf-visit-file)]])
+    ("RET" "Visit file or check log" gandalf-visit)]])
 
 (provide 'gandalf)
 ;;; gandalf.el ends here

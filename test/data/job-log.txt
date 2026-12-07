@@ -1,0 +1,4 @@
+2026-12-02T10:00:01.0000000Z ##[group]Run go test ./...
+2026-12-02T10:00:02.0000000Z [32mok[0m  widgets/a
+2026-12-02T10:00:03.0000000Z --- FAIL: TestMain
+2026-12-02T10:00:04.0000000Z ##[error]Process completed with exit code 1.

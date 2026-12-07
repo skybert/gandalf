@@ -50,6 +50,8 @@ case "$1" in
       "GET repos/carol/fork/contents/src/main.go?ref=fix-imports")
         printf '{"sha":"filesha","encoding":"base64","content":"%s"}' \
                "$(base64 < "$d/main.go" | tr -d '\r\n')" ;;
+      "GET repos/acme/widgets/actions/jobs/702/logs") cat "$d/job-log.txt" ;;
+      "GET repos/acme/widgets/actions/jobs/701/logs") echo "HTTP 410: logs expired" >&2; exit 1 ;;
       PUT*) echo '{"commit":{"sha":"deadbeef1234"}}' ;;
       POST*) echo '{}' ;;
       *) echo "fake-gh: unknown api call $method $path" >&2; exit 1 ;;

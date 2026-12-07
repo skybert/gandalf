@@ -177,6 +177,77 @@ Binary files a/logo.png and b/logo.png differ
                                              ((conclusion . "SUCCESS")))))
                  "1 failed, 1 pending, 2 passed, 1 skipped")))
 
+;;;; Checks
+
+(ert-deftest gandalf-test-check-helpers ()
+  (should (equal (gandalf--check-job "https://github.com/a/b/actions/runs/7/job/701")
+                 '("github.com" "a/b" "701")))
+  (should (equal (gandalf--check-job "https://ghe.example.com/a/b/actions/runs/7/jobs/9?pr=1")
+                 '("ghe.example.com" "a/b" "9")))
+  (should-not (gandalf--check-job "https://jenkins.example.com/job/widgets/42/"))
+  (should-not (gandalf--check-job nil))
+  (should (equal (gandalf--check-name '((name . "test") (workflowName . "CI"))) "CI / test"))
+  (should (equal (gandalf--check-name '((context . "ci/jenkins"))) "ci/jenkins"))
+  (should (equal (gandalf--check-duration '((startedAt . "2026-12-02T10:00:00Z")
+                                            (completedAt . "2026-12-02T10:01:05Z")))
+                 "1m05s"))
+  (let ((log (gandalf--format-check-log
+              "2026-12-02T10:00:01.0000000Z a\r\n2026-12-02T10:00:02.1Z \e[32mok\e[0m\r\nmore\n")))
+    ;; The text is just the log; the shortened time is display-only.
+    (should (equal (substring-no-properties log) "a\nok\nmore\n"))
+    (should (equal (get-text-property 0 'line-prefix log) "10:00:01 "))
+    (should (equal (get-text-property 2 'line-prefix log) "10:00:02 "))
+    (should (equal (get-text-property 5 'line-prefix log) "         "))))
+
+(ert-deftest gandalf-test-checks-section ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (should (re-search-forward "^Checks (3) 1 failed, 2 passed$" nil t))
+            ;; A failure keeps the section open, failures listed first.
+            (forward-line 1)
+            (should-not (invisible-p (point)))
+            (should (looking-at-p "  ✗ CI / test failure in 42s$"))
+            (should (search-forward "ci/jenkins" nil t))
+            (should (equal (gandalf--uri-at (point)) "https://jenkins.example.com/job/widgets/42/"))
+            ;; RET on an Actions job opens its log.
+            (goto-char (point-min))
+            (search-forward "CI / test")
+            (save-window-excursion
+              (gandalf-visit)
+              (let ((log (current-buffer)))
+                (should (derived-mode-p 'gandalf-check-log-mode))
+                (gandalf-test--wait (lambda () (with-current-buffer log
+                                                 (string-match-p "exit code 1" (buffer-string)))))
+                (with-current-buffer log
+                  (should-not (string-match-p "2026-12-02T" (buffer-string)))
+                  (should-not (string-match-p "\e" (buffer-string)))
+                  ;; Point starts at the first error.
+                  (should (looking-at-p "##\\[error\\]"))
+                  (should (eq (key-binding "g") #'gandalf-check-log-refresh)))
+                (kill-buffer log)))
+            ;; A log that cannot be fetched says so.
+            (goto-char (point-min))
+            (search-forward "CI / build")
+            (save-window-excursion
+              (gandalf-visit)
+              (let ((log (current-buffer)))
+                (gandalf-test--wait (lambda () (with-current-buffer log
+                                                 (string-match-p "logs expired" (buffer-string)))))
+                (kill-buffer log))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-checks-fold-when-green ()
+  (let ((gandalf--folded nil) (gandalf--unfolded nil))
+    (with-temp-buffer
+      (gandalf--insert-checks '(((name . "build") (conclusion . "SUCCESS"))))
+      (should (member "checks" gandalf--folded))
+      (goto-char (point-min))
+      (search-forward "build")
+      (should (invisible-p (point))))))
+
 (ert-deftest gandalf-test-url-path ()
   (should (equal (gandalf--url-path "dir/a file#1.txt") "dir/a%20file%231.txt")))
 
@@ -264,7 +335,7 @@ Binary files a/logo.png and b/logo.png differ
               (should (string-match-p "Suggested change" text))
               (should (string-match-p "Outdated comments (1)" text))
               (should (string-match-p "Old remark" text))
-              (should (string-match-p "1 passed" text)))
+              (should (string-match-p "1 failed, 2 passed" text)))
             ;; The thread is placed right after its diff line.
             (goto-char (point-min))
             (search-forward "+\tfmt.Println(\"c\")")
@@ -295,6 +366,43 @@ Binary files a/logo.png and b/logo.png differ
               (should (invisible-p (save-excursion (forward-line 2) (point))))
               (gandalf-toggle-section)
               (should-not (invisible-p (save-excursion (forward-line 2) (point))))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-next-section ()
+  "n and p visit section headings, files and diff hunks, skipping folded ones."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (eq (key-binding "n") #'gandalf-next-section))
+            (should (eq (key-binding "p") #'gandalf-previous-section))
+            (cl-flet ((stops (move)
+                        (let (seen)
+                          (while (let ((before (point)))
+                                   (funcall move)
+                                   (/= before (point)))
+                            (push (buffer-substring-no-properties
+                                   (point) (line-end-position))
+                                  seen))
+                          (nreverse seen))))
+              (goto-char (point-min))
+              (let ((forward (stops #'gandalf-next-section)))
+                (should (equal forward
+                               '("Description" "Checks (3) 1 failed, 2 passed" "Reviews (1)"
+                                 "Conversation (1)" "Files changed (2)"
+                                 "modified  src/main.go +4 -2"
+                                 "@@ -1,4 +1,5 @@" "@@ -10,2 +11,2 @@ func main() {"
+                                 "added     README.md +1 -0" "@@ -0,0 +1 @@"
+                                 "Outdated comments (1)")))
+                ;; p retraces the same stops in reverse.
+                (should (equal (stops #'gandalf-previous-section)
+                               (cdr (reverse forward)))))
+              ;; Hunks of a folded file are skipped.
+              (goto-char (point-min))
+              (search-forward "modified  src/main.go")
+              (gandalf-toggle-section)
+              (gandalf-next-section)
+              (should (looking-at-p "added     README.md"))))
         (kill-buffer buf)))))
 
 (ert-deftest gandalf-test-comment-target ()
@@ -520,22 +628,74 @@ Binary files a/logo.png and b/logo.png differ
   "gh commands, their stderr and messages are written to *gandalf*."
   (gandalf-test--with-fake-gh
     (when (get-buffer gandalf-log-buffer) (kill-buffer gandalf-log-buffer))
-    (let (err)
+    (let ((gandalf-debug t) err)
       (gandalf--gh '("fail") :errback (lambda (m) (setq err m)))
       (gandalf-test--wait (lambda () err))
       (gandalf--message "hello %s" "log")
       (with-current-buffer gandalf-log-buffer
         (should (derived-mode-p 'gandalf-log-mode))
-        (should (string-match-p "\\$ .*fake-gh fail" (buffer-string)))
-        (should (string-match-p "exit 1: fail .*\n.*something went wrong" (buffer-string)))
+        (goto-char (point-min))
+        (should (re-search-forward "^.*fake-gh fail$" nil t))
+        ;; The time and "$ " are display-only, so the line can be copied
+        ;; and run as is.
+        (should (equal (thing-at-point 'line t)
+                       (concat (gandalf--shell-quote gandalf-gh-program) " fail\n")))
+        (should (string-match-p "\\$ " (get-text-property (line-beginning-position)
+                                                          'line-prefix)))
+        ;; The completion entry is the same command, with the status
+        ;; in the display-only prefix, followed by stderr.
+        (forward-line 1)
+        (should (equal (thing-at-point 'line t)
+                       (concat (gandalf--shell-quote gandalf-gh-program) " fail\n")))
+        (should (string-match-p "\\`[0-9:]+ exit 1 ([0-9.]+s) \\$ \\'"
+                                (get-text-property (point) 'line-prefix)))
+        (forward-line 1)
+        (should (looking-at-p "something went wrong$"))
         (should (string-match-p "hello log" (buffer-string)))))))
+
+(ert-deftest gandalf-test-log-only-finished ()
+  "Without `gandalf-debug', only finished commands are logged."
+  (gandalf-test--with-fake-gh
+    (when (get-buffer gandalf-log-buffer) (kill-buffer gandalf-log-buffer))
+    (let ((gandalf-debug nil) done)
+      (gandalf--gh '("pr" "view" "1") :repo "acme/widgets"
+                   :callback (lambda (_) (setq done t)))
+      (with-current-buffer (get-buffer-create gandalf-log-buffer)
+        (should (string-empty-p (buffer-string))))
+      (gandalf-test--wait (lambda () done))
+      (with-current-buffer gandalf-log-buffer
+        (should (equal (buffer-string)
+                       (concat "GH_REPO=acme/widgets "
+                               (gandalf--shell-quote gandalf-gh-program) " pr view 1\n")))
+        (should (string-match-p " ok (" (get-text-property (point-min) 'line-prefix)))))))
 
 (ert-deftest gandalf-test-shell-quote ()
   (should (equal (gandalf--shell-quote "--author=@me") "--author=@me"))
+  (should (equal (gandalf--shell-quote "repos/a/b/pulls/1/comments") "repos/a/b/pulls/1/comments"))
+  (should (equal (gandalf--shell-quote "GH_HOST=x") "GH_HOST=x"))
+  ;; ? globs in zsh, failing with "no matches found".
   (should (equal (gandalf--shell-quote "repos/a/b/pulls/1/comments?per_page=100")
-                 "repos/a/b/pulls/1/comments?per_page=100"))
-  (should (equal (gandalf--shell-quote "a b") (shell-quote-argument "a b")))
-  (should (equal (gandalf--shell-quote "it's") (shell-quote-argument "it's"))))
+                 "'repos/a/b/pulls/1/comments?per_page=100'"))
+  (should (equal (gandalf--shell-quote "a b") "'a b'"))
+  (should (equal (gandalf--shell-quote "it's") "'it'\\''s'"))
+  (should (equal (gandalf--shell-quote "") "''"))
+  ;; Characters zsh would expand or glob are quoted.
+  (dolist (arg '("q={x}" "a?b" "*" "~x" "=ls" "$X" "a!b" "x#y"))
+    (should (string-prefix-p "'" (gandalf--shell-quote arg)))))
+
+(ert-deftest gandalf-test-command-line-runs ()
+  "Logged command lines give the same arguments, env and stdin when run."
+  (let* ((args '("api" "graphql" "-f" "query=query { a(b: \"c\") }" "it's" "" "a b" "*"))
+         (input "line 1\nit's $HOME `x` \\n %s\n")
+         (line (gandalf--command-line
+                (cons "sh" (cons "-c" (cons "printf \"%s|\" \"$GH_REPO\" \"$@\"; printf '<'; cat; printf '>'"
+                                            (cons "sh" args))))
+                '("GH_REPO=acme/wid gets") input)))
+    (dolist (shell (seq-filter #'executable-find '("sh" "zsh" "bash")))
+      (should (equal (with-output-to-string
+                       (call-process shell nil standard-output nil "-c" line))
+                     (concat "acme/wid gets|" (mapconcat (lambda (a) (concat a "|")) args "")
+                             "<" input ">"))))))
 
 (ert-deftest gandalf-test-repo-root-needs-matching-checkout ()
   (with-temp-buffer
@@ -549,12 +709,12 @@ Binary files a/logo.png and b/logo.png differ
     (let ((buf (gandalf-test--open-pr)))
       (unwind-protect
           (with-current-buffer buf
-            (dolist (case '(("alice 2d ago" "Please use a constant" "thread:100")
+            (dolist (case '(("alice [0-9]+[a-z]+ ago" "Please use a constant" "thread:100")
                             ("alice commented" "A few remarks." "review:")
-                            ("bob 2d ago" "Thanks!" "comment:bob:")))
+                            ("bob [0-9]+[a-z]+ ago" "Thanks!" "comment:bob:")))
               (pcase-let ((`(,heading ,body ,key) case))
                 (goto-char (point-min))
-                (search-forward heading)
+                (re-search-forward heading)
                 (let ((pos (save-excursion (search-forward body) (point))))
                   (should-not (invisible-p pos))
                   (gandalf-toggle-section)
@@ -566,7 +726,7 @@ Binary files a/logo.png and b/logo.png differ
                   (should (invisible-p (save-excursion (goto-char (point-min))
                                                        (search-forward body) (point))))
                   (goto-char (point-min))
-                  (search-forward heading)
+                  (re-search-forward heading)
                   (gandalf-toggle-section)
                   (should-not (invisible-p (save-excursion (search-forward body) (point))))))))
         (kill-buffer buf)))))
