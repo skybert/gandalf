@@ -1,4 +1,4 @@
-{"number":42,"title":"Use fmt properly","body":"This PR fixes the imports.\r\n\r\nAnd prints c.","author":{"login":"carol"},"state":"OPEN","isDraft":false,"url":"https://github.com/acme/widgets/pull/42","headRefName":"fix-imports","headRefOid":"abc123","baseRefName":"main","reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","additions":5,"deletions":2,"changedFiles":2,
+{"number":42,"title":"Use fmt properly","body":"This PR fixes the imports.\r\n\r\nAnd prints c.","author":{"login":"carol"},"state":"OPEN","isDraft":false,"url":"https://github.com/acme/widgets/pull/42","headRefName":"fix-imports","headRefOid":"abc123","baseRefName":"main","reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","additions":5,"deletions":2,"changedFiles":2,
  "reviewRequests":[{"login":"bob"}],
  "reviews":[{"author":{"login":"alice"},"state":"COMMENTED","body":"A few remarks.","submittedAt":"2026-12-02T10:00:00Z"},{"author":{"login":"alice"},"state":"COMMENTED","body":"","submittedAt":"2026-12-02T10:00:00Z"}],
  "comments":[{"author":{"login":"bob"},"body":"Thanks!","createdAt":"2026-12-02T11:00:00Z","url":"https://github.com/acme/widgets/pull/42#issuecomment-1"}],
@@ -7,4 +7,6 @@
   {"__typename":"CheckRun","name":"test","workflowName":"CI","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-02T10:00:00Z","completedAt":"2026-12-02T10:00:42Z","detailsUrl":"https://github.com/acme/widgets/actions/runs/7/job/702"},
   {"__typename":"StatusContext","context":"ci/jenkins","state":"SUCCESS","targetUrl":"https://jenkins.example.com/job/widgets/42/"}],
  "createdAt":"2026-12-01T09:00:00Z","updatedAt":"2026-12-02T11:00:00Z",
- "headRepository":{"name":"fork"},"headRepositoryOwner":{"login":"carol"}}
+ "headRepository":{"name":"fork"},"headRepositoryOwner":{"login":"carol"},
+ "commits":[{"oid":"1111111aaaaaaa","messageHeadline":"Import fmt in a block","authors":[{"login":"carol","name":"Carol"}],"committedDate":"2026-12-01T09:00:00Z"},
+  {"oid":"abc123ffffffff","messageHeadline":"Print c","authors":[{"login":"","name":"Carol C"}],"committedDate":"2026-12-01T10:00:00Z"}]}

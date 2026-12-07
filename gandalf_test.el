@@ -239,6 +239,126 @@ Binary files a/logo.png and b/logo.png differ
                 (kill-buffer log))))
         (kill-buffer buf)))))
 
+(ert-deftest gandalf-test-check-log-old-gh ()
+  "A gh that does not know --allow-escape-sequences still shows the log."
+  (gandalf-test--with-fake-gh
+    (let ((process-environment (cons "FAKE_GH_OLD=1" process-environment))
+          (buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "CI / test")
+            (save-window-excursion
+              (gandalf-visit)
+              (let ((log (current-buffer)))
+                (gandalf-test--wait (lambda () (with-current-buffer log
+                                                 (string-match-p "exit code 1" (buffer-string)))))
+                (kill-buffer log))))
+        (kill-buffer buf)))))
+
+;;;; Merging
+
+(ert-deftest gandalf-test-merge-button-visibility ()
+  "The [Merge PR] button is shown only when the PR is ready to be merged."
+  (dolist (case '((("OPEN" nil "CLEAN") . t)
+                  (("OPEN" nil "HAS_HOOKS") . t)
+                  (("OPEN" t "CLEAN") . nil)
+                  (("OPEN" nil "BLOCKED") . nil)
+                  (("OPEN" nil "BEHIND") . nil)
+                  (("OPEN" nil "DIRTY") . nil)
+                  (("OPEN" nil "UNSTABLE") . nil)
+                  (("OPEN" nil "UNKNOWN") . nil)
+                  (("OPEN" nil nil) . nil)
+                  (("MERGED" nil "CLEAN") . nil)
+                  (("CLOSED" nil "CLEAN") . nil)))
+    (pcase-let ((`((,state ,draft ,merge-state) . ,shown) case))
+      (with-temp-buffer
+        (setq gandalf--pr `((number . 1) (title . "t") (state . ,state)
+                            (isDraft . ,draft) (mergeStateStatus . ,merge-state)))
+        (gandalf--insert-header)
+        (should (eq shown (and (string-match-p
+                                "^\\[Review changes\\] \\[Add comment\\] \\[Merge PR\\]$"
+                                (buffer-string))
+                               t)))
+        (should (string-match-p "^\\[Review changes\\] \\[Add comment\\]" (buffer-string)))))))
+
+(ert-deftest gandalf-test-merge ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr))
+          (gandalf-merge-method 'ask))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (should (search-forward "[Merge PR]" nil t))
+            ;; Take the position now: rebinding primitives with
+            ;; `cl-letf' may clobber the match data.
+            (let ((button (match-beginning 0)))
+              (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "squash"))
+                        ((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+                (push-button button)))
+            ;; Only the commit shown is merged.
+            (gandalf-test--wait
+             (lambda () (member "pr merge 42 --squash --match-head-commit abc123 <>"
+                                (gandalf-test--calls))))
+            ;; Declining the confirmation merges nothing.
+            (let ((calls (length (gandalf-test--calls))))
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+                (gandalf-merge "merge"))
+              (accept-process-output nil 0.2)
+              (should (= calls (length (gandalf-test--calls)))))
+            ;; Refuses when the PR is not ready.
+            (setf (alist-get 'mergeStateStatus gandalf--pr) "BLOCKED")
+            (should-error (call-interactively #'gandalf-merge) :type 'user-error))
+        (kill-buffer buf)))))
+
+;;;; Commits
+
+(ert-deftest gandalf-test-commits ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            ;; The commits come last.
+            (goto-char (point-min))
+            (should (re-search-forward "^Commits (2)\n" nil t))
+            (should (looking-at-p "  1111111 Import fmt in a block carol [0-9]+[a-z]+ ago$"))
+            (forward-line 1)
+            (should (looking-at-p "  abc123f Print c Carol C "))
+            (should (equal (gandalf--uri-at (point))
+                           "https://github.com/acme/widgets/commit/abc123ffffffff"))
+            (should (string-blank-p (buffer-substring (line-beginning-position 2) (point-max))))
+            ;; RET shows the commit with its headers and diff.
+            (let ((win (selected-window)))
+              (save-window-excursion
+                (gandalf-visit)
+                (let ((commit (current-buffer)))
+                  (should (derived-mode-p 'gandalf-commit-mode))
+                  (should (derived-mode-p 'diff-mode))
+                  (should buffer-read-only)
+                  (gandalf-test--wait (lambda () (with-current-buffer commit
+                                                   (string-match-p "^\\+\tfmt.Println(\"c\")"
+                                                                   (buffer-string)))))
+                  (should (string-match-p "^From: Carol C" (buffer-string)))
+                  (should (string-match-p "^Subject: \\[PATCH\\] Print c" (buffer-string)))
+                  ;; The keys of a read-only diff, as in `vc-diff', work.
+                  (should (eq (key-binding "n") #'diff-hunk-next))
+                  (should (eq (key-binding "p") #'diff-hunk-prev))
+                  (should (eq (key-binding "N") #'diff-file-next))
+                  (should (eq (key-binding (kbd "RET")) #'diff-goto-source))
+                  (should (eq (key-binding "w") #'diff-kill-ring-save))
+                  (should (eq (key-binding "g") #'gandalf-commit-refresh))
+                  (should (eq (key-binding (kbd "C-c C-c")) #'diff-goto-source))
+                  (should (eq (key-binding (kbd "C-c C-o")) #'gandalf-commit-browse))
+                  (goto-char (point-min))
+                  (diff-hunk-next)
+                  (should (looking-at-p "@@ -10,2 \\+11,2 @@"))
+                  (should (eq (key-binding "q") #'gandalf-commit-quit))
+                  ;; q closes it.
+                  (gandalf-commit-quit)
+                  (should-not (buffer-live-p commit))
+                  (should (eq (selected-window) win))))))
+        (kill-buffer buf)))))
+
 (ert-deftest gandalf-test-checks-fold-when-green ()
   (let ((gandalf--folded nil) (gandalf--unfolded nil))
     (with-temp-buffer
@@ -393,7 +513,7 @@ Binary files a/logo.png and b/logo.png differ
                                  "modified  src/main.go +4 -2"
                                  "@@ -1,4 +1,5 @@" "@@ -10,2 +11,2 @@ func main() {"
                                  "added     README.md +1 -0" "@@ -0,0 +1 @@"
-                                 "Outdated comments (1)")))
+                                 "Outdated comments (1)" "Commits (2)")))
                 ;; p retraces the same stops in reverse.
                 (should (equal (stops #'gandalf-previous-section)
                                (cdr (reverse forward)))))
@@ -485,6 +605,53 @@ Binary files a/logo.png and b/logo.png differ
             (gandalf-test--wait
              (lambda () (member "pr edit 42 --add-reviewer @copilot,bob <>"
                                 (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-reviewer-candidates ()
+  "Reviewers are completed from the repository's contributors."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let (offered)
+              (cl-letf (((symbol-function 'completing-read-multiple)
+                         (lambda (_prompt table &rest _) (setq offered table) '("dave"))))
+                (call-interactively #'gandalf-request-review))
+              ;; Configured first, then past reviewers, then contributors;
+              ;; no bots, and not the author, who cannot review their own PR.
+              (should (equal offered '("@copilot" "alice" "dave" "bob"))))
+            (gandalf-test--wait
+             (lambda () (member "pr edit 42 --add-reviewer dave <>" (gandalf-test--calls))))
+            ;; Fetched only once.
+            (gandalf--reviewer-candidates)
+            (should (= 1 (cl-count-if (lambda (c) (string-match-p "contributors" c))
+                                      (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-reviewer-candidates-without-contributors ()
+  "Completion still works when the contributors can't be fetched."
+  (gandalf-test--with-fake-gh
+    (setenv "FAKE_GH_NO_CONTRIBUTORS" "1")
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (equal (gandalf--reviewer-candidates) '("@copilot" "alice"))))
+        (setenv "FAKE_GH_NO_CONTRIBUTORS" nil)
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-author-link ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr))
+          browsed)
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Author    ")
+            (should (looking-at "carol$"))
+            (should (equal (gandalf-copy-uri) "https://github.com/carol"))
+            (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq browsed url))))
+              (push-button (point)))
+            (should (equal browsed "https://github.com/carol")))
         (kill-buffer buf)))))
 
 (ert-deftest gandalf-test-apply-suggestion-commit ()
@@ -580,8 +747,9 @@ Binary files a/logo.png and b/logo.png differ
               (should (string-match-p "\\[draft\\] WIP" (buffer-string)))
               (should (cl-some (lambda (c) (string-match-p "search prs --author=@me .*--state=open org:acme" c))
                                (gandalf-test--calls)))
-              (should (cl-some (lambda (c) (string-match-p "search prs --assignee=@me" c))
-                               (gandalf-test--calls)))
+              (dolist (flag '("--assignee=@me" "--review-requested=@me" "--reviewed-by=@me"))
+                (should (cl-some (lambda (c) (string-match-p (concat "search prs " flag) c))
+                                 (gandalf-test--calls))))
               ;; RET opens the PR from its URL.
               (goto-char (point-min))
               (while (not (equal (tabulated-list-get-id) gandalf-test--url))
@@ -591,6 +759,36 @@ Binary files a/logo.png and b/logo.png differ
                 (should (equal (buffer-name pr) "*gandalf: acme/widgets#42*"))
                 (kill-buffer pr)))
           (kill-buffer buf))))))
+
+(ert-deftest gandalf-test-list-toggle-long ()
+  "l toggles between open pull requests and all of them."
+  (gandalf-test--with-fake-gh
+    (let ((buf (save-window-excursion (gandalf-list-prs) (current-buffer))))
+      (unwind-protect
+          (with-current-buffer buf
+            (gandalf-test--wait (lambda () tabulated-list-entries))
+            (should (eq (key-binding "l") #'gandalf-list-toggle-long))
+            (let ((n (length (gandalf-test--calls))))
+              (gandalf-list-toggle-long)
+              (should (equal gandalf--state "all"))
+              (gandalf-test--wait (lambda () (>= (length (gandalf-test--calls))
+                                                 (+ n (length gandalf-list-queries)))))
+              (should (cl-every (lambda (c) (not (string-match-p "--state\\|--merged" c)))
+                                (nthcdr n (gandalf-test--calls)))))
+            (gandalf-list-toggle-long)
+            (should (equal gandalf--state "open"))
+            ;; Let the searches finish so they don't log into later tests.
+            (gandalf-test--wait (lambda () (equal mode-line-process " [open]"))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-list-closed-entry ()
+  (let ((title (aref (cadr (gandalf--list-entry
+                            '((number . 1) (title . "Old") (state . "merged")
+                              (updatedAt . "2026-12-01T10:00:00Z"))
+                            nil))
+                     2)))
+    (should (equal title "[merged] Old"))
+    (should (eq (get-text-property 0 'face title) 'gandalf-hint))))
 
 (ert-deftest gandalf-test-list-state-args ()
   (with-temp-buffer

@@ -1,0 +1,17 @@
+From abc123ffffffff Mon Sep 17 00:00:00 2001
+From: Carol C <carol@example.com>
+Date: Tue, 1 Dec 2026 10:00:00 +0000
+Subject: [PATCH] Print c
+
+---
+ src/main.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/main.go b/src/main.go
+index 1111111..2222222 100644
+--- a/src/main.go
++++ b/src/main.go
+@@ -10,2 +11,2 @@ func main() {
+ 	fmt.Println("a")
+-	fmt.Println("b")
++	fmt.Println("c")

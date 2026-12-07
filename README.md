@@ -32,9 +32,14 @@ manually.
 
 ## gandalf-list-prs
 
-Lists all PRs that the user has been assigned, or has created. Hitting
+Lists all PRs that the user has created, been assigned, been asked to
+review, or has reviewed (see `gandalf-list-queries`). Hitting
 `RET` on any of these opens the PR in a dedicated buffer using
 `gandalf-view-pr`. Hitting `g` updates the list.
+
+Hitting `l` toggles the long list, which also includes merged and
+closed PRs, marked `[merged]` and `[closed]`. Use `f` to pick a single
+state (open, closed, merged or all).
 
 ## gandalf-view-pr
 

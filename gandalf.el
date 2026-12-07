@@ -31,7 +31,8 @@
 ;;
 ;; Entry points:
 ;;
-;;   M-x gandalf-list-prs   list pull requests you created or are assigned
+;;   M-x gandalf-list-prs   list pull requests you created, are assigned
+;;                          or review
 ;;   M-x gandalf-view-pr    open a pull request by its URL
 ;;   M-x gandalf-show-log   show the *gandalf* buffer with all output
 ;;
@@ -748,11 +749,15 @@ TARGET is not found."
 
 (defcustom gandalf-list-queries
   '(("created" . "--author=@me")
-    ("assigned" . "--assignee=@me"))
+    ("assigned" . "--assignee=@me")
+    ("review" . "--review-requested=@me")
+    ("reviewed" . "--reviewed-by=@me"))
   "Searches combined by `gandalf-list-prs'.
 Each entry is (ROLE . FLAG) where FLAG is a `gh search prs' option.
-ROLE is shown in the list.  Add (\"review\" . \"--review-requested=@me\")
-to include pull requests waiting for your review."
+ROLE is shown in the list.  By default the list has the pull requests
+you created, are assigned, are asked to review and have reviewed;
+GitHub drops the review request once you review, so \"reviewed\" keeps
+those listed."
   :type '(alist :key-type string :value-type string))
 
 (defvar-local gandalf--search nil
@@ -765,6 +770,7 @@ to include pull requests waiting for your review."
   "RET" #'gandalf-list-view-pr
   "s" #'gandalf-list-set-search
   "f" #'gandalf-list-set-state
+  "l" #'gandalf-list-toggle-long
   "o" #'gandalf-list-browse
   "w" #'gandalf-copy-uri
   "$" #'gandalf-show-log)
@@ -797,7 +803,7 @@ to include pull requests waiting for your review."
 
 ;;;###autoload
 (defun gandalf-list-prs ()
-  "List the pull requests you have created or been assigned.
+  "List the pull requests you have created, been assigned or review.
 They are found with `gh search prs' across every repository on
 your GitHub host, so this works from any directory.  See
 `gandalf-list-queries' for what is included."
@@ -889,8 +895,11 @@ your GitHub host, so this works from any directory.  See
           (vector (or .repository.nameWithOwner "")
                   (propertize (number-to-string .number) 'face 'gandalf-label
                               'gandalf-number .number)
-                  (propertize (concat (if .isDraft "[draft] " "") .title)
-                              'face (if .isDraft 'gandalf-hint 'default))
+                  (let ((closed (and .state (not (equal (downcase .state) "open")))))
+                    (propertize (concat (cond (closed (format "[%s] " (downcase .state)))
+                                              (.isDraft "[draft] "))
+                                        .title)
+                                'face (if (or closed .isDraft) 'gandalf-hint 'default)))
                   (or .author.login "")
                   (string-join roles ", ")
                   (propertize (gandalf--ago .updatedAt) 'face 'gandalf-hint
@@ -912,6 +921,12 @@ For example \"repo:OWNER/REPO\" or \"label:bug\"."
                gandalf-list-mode)
   (setq gandalf--state state)
   (gandalf-list-refresh))
+
+(defun gandalf-list-toggle-long ()
+  "Toggle between listing only open pull requests and all of them.
+The long list also shows merged and closed pull requests."
+  (interactive nil gandalf-list-mode)
+  (gandalf-list-set-state (if (equal gandalf--state "open") "all" "open")))
 
 (defun gandalf-list-view-pr ()
   "Open the pull request at point."
@@ -1561,6 +1576,16 @@ It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
             (if face (propertize value 'face face) value)
             "\n")))
 
+(defun gandalf--user-link (login)
+  "Return LOGIN as a button opening the user's GitHub profile."
+  (let ((url (format "%s/%s" (gandalf--web-base) (url-hexify-string login))))
+    (make-text-button (copy-sequence login) nil
+                      'face 'gandalf-button
+                      'follow-link t
+                      'help-echo (concat "Open " url)
+                      'gandalf-uri url
+                      'action (lambda (_) (browse-url url)))))
+
 (defun gandalf--checks-summary (rollup)
   "Summarize the status check ROLLUP, or return nil if there are none."
   (when rollup
@@ -1824,7 +1849,7 @@ know that flag, the log is fetched again without it."
     (gandalf--field "State" (concat (gandalf--humanize .state) (if .isDraft " (draft)" ""))
                     (pcase .state ("OPEN" 'gandalf-good) ("MERGED" 'font-lock-keyword-face)
                            (_ 'gandalf-bad)))
-    (gandalf--field "Author" .author.login)
+    (gandalf--field "Author" (and .author.login (gandalf--user-link .author.login)))
     (gandalf--field "Branch" (format "%s → %s" .headRefName .baseRefName))
     (gandalf--field "Review" (gandalf--humanize .reviewDecision)
                     (gandalf--review-face .reviewDecision))
@@ -2761,6 +2786,53 @@ The commit is made on the pull request's head branch."
 
 ;;;; Reviewers and agents
 
+(defvar-local gandalf--contributors nil
+  "Logins of the repository's contributors, or `failed'.
+Fetched the first time reviewers are asked for.")
+
+(defun gandalf--contributors ()
+  "Return the logins of the repository's contributors, most active first.
+They are fetched once per buffer; on failure the list is empty."
+  (unless gandalf--contributors
+    (let ((buf (current-buffer)) done)
+      (gandalf--api "GET" (format "repos/%s/contributors?per_page=100" gandalf--repo)
+                    :callback
+                    (lambda (users)
+                      (gandalf--with-live-buffer buf
+                        (setq gandalf--contributors
+                              (or (delq nil (mapcar
+                                             (lambda (u)
+                                               (let-alist u
+                                                 (unless (or (equal .type "Bot")
+                                                             (string-suffix-p "[bot]" (or .login "")))
+                                                   .login)))
+                                             users))
+                                  'failed)))
+                      (setq done t))
+                    :errback
+                    ;; gh's error is already in the log; completing
+                    ;; without contributors is better than failing.
+                    (lambda (_)
+                      (gandalf--with-live-buffer buf (setq gandalf--contributors 'failed))
+                      (setq done t)))
+      (let ((deadline (+ (float-time) 10)))
+        (while (and (not done) (< (float-time) deadline))
+          (accept-process-output nil 0.05)))))
+  (and (listp gandalf--contributors) gandalf--contributors))
+
+(defun gandalf--reviewer-candidates ()
+  "Return the reviewers to offer: configured ones, past reviewers and contributors.
+The pull request's author is left out, since GitHub does not let
+them review their own pull request."
+  (let ((author (let-alist gandalf--pr .author.login)))
+    (remove author
+            (delete-dups
+             (delq nil
+                   (append gandalf-reviewer-candidates
+                           (mapcar (lambda (r) (let-alist r .author.login))
+                                   (alist-get 'reviews gandalf--pr))
+                           (gandalf--contributors)))))))
+
 (defun gandalf-request-review (reviewers)
   "Request reviews from REVIEWERS.
 Reviewers are user logins, ORG/TEAM names, or \"@copilot\" for
@@ -2770,10 +2842,7 @@ GitHub's Copilot code review agent."
      (gandalf--ensure-loaded)
      (list (completing-read-multiple
             "Request review from (comma separated): "
-            (delete-dups
-             (append gandalf-reviewer-candidates
-                     (mapcar (lambda (r) (let-alist r .author.login))
-                             (alist-get 'reviews gandalf--pr)))))))
+            (gandalf--reviewer-candidates))))
    gandalf-pr-mode)
   (let ((reviewers (cl-remove-if #'string-blank-p (mapcar #'string-trim reviewers)))
         (buf (current-buffer)))
