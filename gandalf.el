@@ -50,6 +50,7 @@
 ;;   A   apply the suggested change at point
 ;;   R   resolve the comment thread at point (or unresolve it)
 ;;   w   copy the web URI of the thing at point (comment, line, PR)
+;;   M   merge the pull request, when it is ready to be merged
 ;;   v   request reviewers, including agents such as @copilot
 ;;   V   run a local review agent (e.g. Claude Code) on the PR
 ;;   g   refresh
@@ -133,6 +134,16 @@ edits the file in your working tree, and `ask' asks every time."
   :type '(choice (const :tag "Ask" ask)
                  (const :tag "Commit to the PR branch" commit)
                  (const :tag "Edit local working tree" local)))
+
+(defcustom gandalf-merge-method 'ask
+  "How `gandalf-merge' merges a pull request.
+`merge' makes a merge commit, `squash' squashes the commits into one,
+`rebase' rebases them onto the base branch, and `ask' asks every time.
+The repository must allow the method."
+  :type '(choice (const :tag "Ask" ask)
+                 (const :tag "Merge commit" merge)
+                 (const :tag "Squash and merge" squash)
+                 (const :tag "Rebase and merge" rebase)))
 
 (defcustom gandalf-reviewer-candidates '("@copilot")
   "Reviewers offered by `gandalf-request-review'.
@@ -938,9 +949,9 @@ viewerCanUnresolve and resolvedBy.")
 
 (defconst gandalf--pr-fields
   (concat "number,title,body,author,state,isDraft,url,headRefName,headRefOid,"
-          "baseRefName,reviewDecision,mergeable,additions,deletions,changedFiles,"
+          "baseRefName,reviewDecision,mergeable,mergeStateStatus,additions,deletions,changedFiles,"
           "reviewRequests,reviews,comments,labels,statusCheckRollup,createdAt,"
-          "updatedAt,headRepository,headRepositoryOwner")
+          "updatedAt,headRepository,headRepositoryOwner,commits")
   "Fields requested from `gh pr view'.")
 
 (defvar-keymap gandalf-pr-mode-map
@@ -960,6 +971,7 @@ viewerCanUnresolve and resolvedBy.")
   "v" #'gandalf-request-review
   "V" #'gandalf-agent-review
   "k" #'gandalf-checkout
+  "M" #'gandalf-merge
   "o" #'gandalf-browse
   "w" #'gandalf-copy-uri
   "$" #'gandalf-show-log
@@ -1375,8 +1387,152 @@ BODY-FN the rest."
            "outdated"
            (propertize (format "Outdated comments (%d)" (length unplaced))
                        'face 'gandalf-heading)
-           (lambda () (mapc #'gandalf--insert-outdated-thread unplaced))))))
+           (lambda () (mapc #'gandalf--insert-outdated-thread unplaced)))))
+      (gandalf--insert-commits .commits))
     (gandalf--restore-positions positions)))
+
+;;;;; Commits
+
+(defun gandalf--insert-commits (commits)
+  "Insert the section listing the pull request's COMMITS."
+  (when commits
+    (insert "\n")
+    (gandalf--section
+     "commits"
+     (propertize (format "Commits (%d)" (length commits)) 'face 'gandalf-heading)
+     (lambda ()
+       (dolist (c commits)
+         (let-alist c
+           (let ((start (point))
+                 (author (let-alist (car .authors)
+                           (cond ((and .login (not (string-empty-p .login))) .login)
+                                 (.name)
+                                 (t "")))))
+             (insert "  ")
+             (insert-text-button (substring (or .oid "") 0 (min 7 (length .oid)))
+                                 'face 'gandalf-button
+                                 'follow-link t
+                                 'help-echo "Show this commit"
+                                 'action (lambda (_) (gandalf--open-commit c)))
+             (insert " " (or .messageHeadline "")
+                     " " (propertize (concat author
+                                             (if (string-empty-p author) "" " ")
+                                             (gandalf--ago (or .committedDate .authoredDate)))
+                                     'face 'gandalf-hint)
+                     "\n")
+             (add-text-properties
+              start (point)
+              (list 'gandalf-commit c
+                    'gandalf-uri (format "%s/%s/commit/%s"
+                                         (gandalf--web-base) gandalf--repo .oid))))))))))
+
+(defvar-local gandalf--commit nil "The commit shown in a commit buffer.")
+(defvar-local gandalf--commit-web-base nil "Web URL of the host of the commit shown.")
+
+(defvar-keymap gandalf-commit-mode-map
+  :doc "Keymap for `gandalf-commit-mode', on top of `diff-mode-map'."
+  "C-c C-o" #'gandalf-commit-browse
+  "C-c C-w" #'gandalf-commit-copy-uri)
+
+(defvar-keymap gandalf-commit-read-only-map
+  :doc "Short keys of `gandalf-commit-mode'.
+They add to the keys of read-only `diff-mode' buffers, as in
+`vc-diff', such as n/p for hunks, N/P for files and RET to visit the
+source."
+  :parent diff-read-only-map
+  "q" #'gandalf-commit-quit
+  "g" #'gandalf-commit-refresh)
+
+(define-derived-mode gandalf-commit-mode diff-mode "Gandalf-Commit"
+  "Major mode showing a commit of a pull request, with its headers and diff.
+It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
+
+\\{gandalf-commit-read-only-map}
+\\{gandalf-commit-mode-map}"
+  (setq buffer-read-only t)
+  ;; `diff-mode' only enables its short keys when the buffer is already
+  ;; read-only as it starts, which a derived mode cannot arrange.  The
+  ;; keys come from a minor mode map, so ours override them there.
+  (setq diff-mode-read-only t)
+  (setq-local minor-mode-overriding-map-alist
+              (list (cons 'diff-mode-read-only gandalf-commit-read-only-map)))
+  (setq-local revert-buffer-function (lambda (&rest _) (gandalf-commit-refresh))))
+
+(defun gandalf--open-commit (commit)
+  "Show COMMIT, from a pull request buffer, in its own buffer."
+  (let* ((oid (alist-get 'oid commit))
+         (buf (get-buffer-create (format "*gandalf-commit: %s %s*"
+                                         gandalf--repo (substring oid 0 (min 7 (length oid))))))
+         (dir gandalf--dir) (host gandalf--host) (repo gandalf--repo)
+         (base (gandalf--web-base)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'gandalf-commit-mode)
+        (gandalf-commit-mode))
+      (setq gandalf--commit commit
+            gandalf--dir dir
+            gandalf--host host
+            gandalf--repo repo)
+      (setq-local gandalf--commit-web-base base)
+      ;; Lets RET (`diff-goto-source') find files in a local checkout.
+      (when-let* ((root (ignore-errors (gandalf--repo-root))))
+        (setq default-directory root))
+      (gandalf-commit-refresh))
+    (pop-to-buffer buf)))
+
+(defun gandalf-commit-refresh ()
+  "Fetch the commit shown again."
+  (interactive nil gandalf-commit-mode)
+  (let ((buf (current-buffer))
+        (oid (alist-get 'oid gandalf--commit)))
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (propertize (format "Loading commit %s…\n" oid) 'face 'gandalf-hint)))
+    (setq mode-line-process " loading…")
+    ;; The patch media type gives the commit headers, message and diff
+    ;; like `git format-patch'.
+    (gandalf--gh (append (list "api" "-X" "GET"
+                               (format "repos/%s/commits/%s" gandalf--repo oid)
+                               "-H" "Accept: application/vnd.github.patch")
+                         (and gandalf--host (list "--hostname" gandalf--host)))
+                 :callback
+                 (lambda (patch)
+                   (gandalf--with-live-buffer buf
+                     (let ((inhibit-read-only t))
+                       (erase-buffer)
+                       (insert (string-replace "\r\n" "\n" patch))
+                       (goto-char (point-min))
+                       (set-buffer-modified-p nil))
+                     (setq mode-line-process nil)))
+                 :errback
+                 (lambda (msg)
+                   (gandalf--with-live-buffer buf
+                     (let ((inhibit-read-only t))
+                       (erase-buffer)
+                       (insert (propertize (format "Could not fetch commit %s:\n%s\n" oid msg)
+                                           'face 'gandalf-bad)))
+                     (setq mode-line-process " error"))))))
+
+(defun gandalf--commit-uri ()
+  "Return the web URI of the commit shown."
+  (format "%s/%s/commit/%s" gandalf--commit-web-base gandalf--repo
+          (alist-get 'oid gandalf--commit)))
+
+(defun gandalf-commit-browse ()
+  "Open the commit shown in a web browser."
+  (interactive nil gandalf-commit-mode)
+  (browse-url (gandalf--commit-uri)))
+
+(defun gandalf-commit-copy-uri ()
+  "Copy the web URI of the commit shown."
+  (interactive nil gandalf-commit-mode)
+  (let ((uri (gandalf--commit-uri)))
+    (kill-new uri)
+    (gandalf--message "Copied %s" uri)))
+
+(defun gandalf-commit-quit ()
+  "Close the commit buffer and the window showing it, if it was made for it."
+  (interactive nil gandalf-commit-mode)
+  (quit-window t))
 
 (defun gandalf--save-positions ()
   "Return the line positions of point and of windows showing the buffer."
@@ -1584,16 +1740,24 @@ gives just its text."
 (defun gandalf-check-log-refresh ()
   "Fetch the console log of the check shown again."
   (interactive nil gandalf-check-log-mode)
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert (propertize (format "%s — loading log…\n" (gandalf--check-name gandalf--check))
+                        'face 'gandalf-hint)))
+  (setq mode-line-process " loading…")
+  (gandalf--fetch-check-log t))
+
+(defun gandalf--fetch-check-log (allow-escapes)
+  "Fetch the log of the check shown in the current buffer and insert it.
+Logs contain terminal color codes, which gh only prints when
+ALLOW-ESCAPES passes --allow-escape-sequences.  If gh is too old to
+know that flag, the log is fetched again without it."
   (pcase-let ((`(,host ,repo ,id) gandalf--check-job)
               (buf (current-buffer))
               (check gandalf--check))
-    (let ((inhibit-read-only t))
-      (erase-buffer)
-      (insert (propertize (format "%s — loading log…\n" (gandalf--check-name check))
-                          'face 'gandalf-hint)))
-    (setq mode-line-process " loading…")
-    (gandalf--gh (list "api" "-X" "GET" (format "repos/%s/actions/jobs/%s/logs" repo id)
-                       "--hostname" host)
+    (gandalf--gh (append (list "api" "-X" "GET" (format "repos/%s/actions/jobs/%s/logs" repo id)
+                               "--hostname" host)
+                         (and allow-escapes '("--allow-escape-sequences")))
                  :host host :repo repo
                  :callback
                  (lambda (text)
@@ -1616,14 +1780,21 @@ gives just its text."
                  :errback
                  (lambda (msg)
                    (gandalf--with-live-buffer buf
-                     (let ((inhibit-read-only t))
-                       (erase-buffer)
-                       (insert (propertize (format "Could not fetch the log of %s:\n%s\n\n"
-                                                   (gandalf--check-name check) msg)
-                                           'face 'gandalf-bad)
-                               (substitute-command-keys
-                                "The job may still be running; \\[gandalf-check-log-refresh] retries, \\[gandalf-check-log-browse] opens it in a browser.\n")))
-                     (setq mode-line-process " error"))))))
+                     (if (and allow-escapes
+                              (string-match-p "unknown flag.*allow-escape-sequences" msg))
+                         (gandalf--fetch-check-log nil)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer)
+                         (insert (propertize (format "Could not fetch the log of %s:\n%s\n\n"
+                                                     (gandalf--check-name check) msg)
+                                             'face 'gandalf-bad)
+                                 (substitute-command-keys
+                                  (concat
+                                   (if (equal (let-alist check .status) "COMPLETED")
+                                       ""
+                                     "The job may still be running.  ")
+                                   "\\[gandalf-check-log-refresh] retries, \\[gandalf-check-log-browse] opens it in a browser.\n"))))
+                       (setq mode-line-process " error")))))))
 
 (defun gandalf-check-log-browse ()
   "Open the check shown in a web browser."
@@ -1678,7 +1849,21 @@ gives just its text."
     (insert " ")
     (gandalf--button "Add comment" #'gandalf-conversation-comment
                      "Add a comment to the conversation")
+    (when (gandalf--mergeable-p)
+      (insert " ")
+      (gandalf--button "Merge PR" (lambda () (call-interactively #'gandalf-merge))
+                       "Merge this pull request"))
     (insert "\n\n")))
+
+(defun gandalf--mergeable-p ()
+  "Return non-nil if the pull request is ready to be merged.
+That is, it is open, not a draft, and GitHub reports its merge state
+as clean: no conflicts, required reviews and checks satisfied, and
+the branch up to date if the base branch requires that."
+  (let-alist gandalf--pr
+    (and (equal .state "OPEN")
+         (not .isDraft)
+         (member .mergeStateStatus '("CLEAN" "HAS_HOOKS")))))
 
 (defun gandalf--insert-reviews (reviews)
   "Insert the REVIEWS section, skipping empty comment-only reviews."
@@ -2068,11 +2253,13 @@ Signal a user error if `gandalf--dir' is not inside one."
     root))
 
 (defun gandalf-visit ()
-  "Show the log of the check at point, or visit the file at point."
+  "Show the commit or check log at point, or visit the file at point."
   (interactive nil gandalf-pr-mode)
-  (if-let* ((check (get-text-property (point) 'gandalf-check)))
-      (gandalf--open-check check)
-    (gandalf-visit-file)))
+  (let ((commit (get-text-property (point) 'gandalf-commit))
+        (check (get-text-property (point) 'gandalf-check)))
+    (cond (commit (gandalf--open-commit commit))
+          (check (gandalf--open-check check))
+          (t (gandalf-visit-file)))))
 
 (defun gandalf-visit-file ()
   "Visit the file at point in the local working tree."
@@ -2724,6 +2911,36 @@ The output is streamed into a buffer as it arrives."
                           :errback done)))
          :initial (string-trim text))))))
 
+(defun gandalf-merge (method)
+  "Merge the pull request with METHOD: \"merge\", \"squash\" or \"rebase\".
+The merge only goes through if the head of the branch is still the
+commit shown, so commits pushed since the last refresh are never
+merged unseen."
+  (interactive
+   (progn
+     (gandalf--ensure-loaded)
+     (unless (gandalf--mergeable-p)
+       (user-error "This pull request is not ready to be merged; try g"))
+     (list (if (eq gandalf-merge-method 'ask)
+               (completing-read "Merge method: " '("squash" "merge" "rebase") nil t)
+             (symbol-name gandalf-merge-method))))
+   gandalf-pr-mode)
+  (let ((buf (current-buffer))
+        (n (number-to-string gandalf--number)))
+    (let-alist gandalf--pr
+      (when (y-or-n-p (format "%s PR #%s \"%s\" into %s? "
+                              (pcase method
+                                ("squash" "Squash and merge")
+                                ("rebase" "Rebase and merge")
+                                (_ "Merge"))
+                              n .title .baseRefName))
+        (gandalf--message "Merging #%s…" n)
+        (gandalf--gh (list "pr" "merge" n (concat "--" method)
+                           "--match-head-commit" .headRefOid)
+                     :callback (lambda (_)
+                                 (gandalf--message "Merged PR #%s" n)
+                                 (gandalf--with-live-buffer buf (gandalf-refresh))))))))
+
 (defun gandalf-checkout ()
   "Check out the pull request branch in the local repository."
   (interactive nil gandalf-pr-mode)
@@ -2758,8 +2975,9 @@ The output is streamed into a buffer as it arrives."
     ("o" "Open in browser" gandalf-browse)
     ("w" "Copy URI at point" gandalf-copy-uri)
     ("k" "Check out" gandalf-checkout)
+    ("M" "Merge" gandalf-merge)
     ("$" "Show log" gandalf-show-log)
-    ("RET" "Visit file or check log" gandalf-visit)]])
+    ("RET" "Visit file, commit or check log" gandalf-visit)]])
 
 (provide 'gandalf)
 ;;; gandalf.el ends here
