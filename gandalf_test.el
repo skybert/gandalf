@@ -301,11 +301,15 @@ Binary files a/logo.png and b/logo.png differ
              (lambda () (member "pr merge 42 --squash --match-head-commit abc123 <>"
                                 (gandalf-test--calls))))
             ;; Declining the confirmation merges nothing.
-            (let ((calls (length (gandalf-test--calls))))
-              (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
-                (gandalf-merge "merge"))
-              (accept-process-output nil 0.2)
-              (should (= calls (length (gandalf-test--calls)))))
+            ;; Count only merges: the refresh after the merge above
+            ;; may still be making calls of its own.
+            (cl-flet ((merges () (seq-count (lambda (c) (string-prefix-p "pr merge" c))
+                                            (gandalf-test--calls))))
+              (let ((calls (merges)))
+                (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+                  (gandalf-merge "merge"))
+                (accept-process-output nil 0.2)
+                (should (= calls (merges)))))
             ;; Refuses when the PR is not ready.
             (setf (alist-get 'mergeStateStatus gandalf--pr) "BLOCKED")
             (should-error (call-interactively #'gandalf-merge) :type 'user-error))
@@ -345,7 +349,12 @@ Binary files a/logo.png and b/logo.png differ
                   (should (eq (key-binding "p") #'diff-hunk-prev))
                   (should (eq (key-binding "N") #'diff-file-next))
                   (should (eq (key-binding (kbd "RET")) #'diff-goto-source))
-                  (should (eq (key-binding "w") #'diff-kill-ring-save))
+                  ;; Whatever w does in a plain read-only diff, as newer Emacsen bind it.
+                  (should (eq (key-binding "w")
+                              (with-temp-buffer
+                                (setq buffer-read-only t)
+                                (diff-mode)
+                                (key-binding "w"))))
                   (should (eq (key-binding "g") #'gandalf-commit-refresh))
                   (should (eq (key-binding (kbd "C-c C-c")) #'diff-goto-source))
                   (should (eq (key-binding (kbd "C-c C-o")) #'gandalf-commit-browse))

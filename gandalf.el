@@ -1454,7 +1454,9 @@ BODY-FN the rest."
 They add to the keys of read-only `diff-mode' buffers, as in
 `vc-diff', such as n/p for hunks, N/P for files and RET to visit the
 source."
-  :parent diff-read-only-map
+  ;; Not `diff-read-only-map' by name: older Emacsen lack it, but every
+  ;; `diff-mode' registers its read-only map under this minor mode.
+  :parent (cdr (assq 'diff-mode-read-only minor-mode-map-alist))
   "q" #'gandalf-commit-quit
   "g" #'gandalf-commit-refresh)
 
