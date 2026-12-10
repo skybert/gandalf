@@ -1078,6 +1078,28 @@ Binary files a/logo.png and b/logo.png differ
                                                      (search-forward "Old remark") (point)))))
         (kill-buffer buf)))))
 
+(ert-deftest gandalf-test-next-unresolved ()
+  "N and P skip resolved threads."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (eq (keymap-lookup gandalf-pr-mode-map "N") #'gandalf-next-unresolved))
+            (should (eq (keymap-lookup gandalf-pr-mode-map "P") #'gandalf-previous-unresolved))
+            (cl-flet ((thread-id () (alist-get 'id (get-text-property (point) 'gandalf-thread))))
+              (goto-char (point-min))
+              (gandalf-next-unresolved)
+              (should (equal (thread-id) 100))
+              ;; The resolved thread 102 is skipped.
+              (let ((pos (point)))
+                (gandalf-next-unresolved)
+                (should-not (equal (thread-id) 102))
+                (goto-char (point-max))
+                (gandalf-previous-unresolved)
+                (should-not (equal (thread-id) 102))
+                (should (>= (point) pos)))))
+        (kill-buffer buf)))))
+
 ;; Resolution state can change elsewhere between refreshes.
 (ert-deftest gandalf-test-resolved-folding-follows-state ()
   "Resolved threads start folded, unresolved ones expanded."

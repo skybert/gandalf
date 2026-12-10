@@ -42,6 +42,7 @@
 ;; In a pull request buffer, press `?' for all commands.  The main ones:
 ;;
 ;;   n/p move to the next/previous section heading, file or diff hunk
+;;   N/P move to the next/previous unresolved comment thread
 ;;   TAB fold or unfold the section at point
 ;;   c   comment on the diff line at point (or the active region),
 ;;       or on the whole file when on a file heading
@@ -977,6 +978,8 @@ viewerCanUnresolve and resolvedBy.")
   "p" #'gandalf-previous-section
   "M-n" #'gandalf-next-thread
   "M-p" #'gandalf-previous-thread
+  "N" #'gandalf-next-unresolved
+  "P" #'gandalf-previous-unresolved
   "RET" #'gandalf-visit
   "c" #'gandalf-comment
   "r" #'gandalf-reply
@@ -2115,7 +2118,9 @@ Resolved threads start folded, like on GitHub."
                             (point))
     (insert (propertize "\n" 'line-prefix (gandalf--gutter nil nil)))
     (add-text-properties start (point) (list 'gandalf-thread (car thread)))
-    (put-text-property start (1+ start) 'gandalf-thread-start t)))
+    (put-text-property start (1+ start) 'gandalf-thread-start t)
+    (unless (alist-get 'isResolved info)
+      (put-text-property start (1+ start) 'gandalf-unresolved-start t))))
 
 (defun gandalf--insert-comment (comment)
   "Insert review COMMENT."
@@ -2214,7 +2219,10 @@ Resolved threads start folded, like on GitHub."
     (if match
         (goto-char (prop-match-beginning match))
       (message "No %s %s" (if forward "next" "previous")
-               (if (eq prop 'gandalf-file-header) "file" "comment")))))
+               (pcase prop
+                 ('gandalf-file-header "file")
+                 ('gandalf-unresolved-start "unresolved comment")
+                 (_ "comment"))))))
 
 (defun gandalf--stop-p (pos)
   "Return non-nil if POS starts a visible section heading or diff hunk."
@@ -2264,6 +2272,17 @@ Headings and hunks hidden in folded sections are skipped."
   "Move to the previous comment thread."
   (interactive nil gandalf-pr-mode)
   (gandalf--goto-prop 'gandalf-thread-start nil))
+
+;; Threads whose resolution state is unknown count as unresolved.
+(defun gandalf-next-unresolved ()
+  "Move to the next unresolved comment thread."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--goto-prop 'gandalf-unresolved-start t))
+
+(defun gandalf-previous-unresolved ()
+  "Move to the previous unresolved comment thread."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--goto-prop 'gandalf-unresolved-start nil))
 
 (defun gandalf--remote-matches-p (root repo)
   "Return non-nil if a git remote of the checkout at ROOT is REPO."
@@ -3066,6 +3085,8 @@ merged unseen."
     ("p" "Previous section/hunk" gandalf-previous-section :transient t)
     ("M-n" "Next comment" gandalf-next-thread :transient t)
     ("M-p" "Previous comment" gandalf-previous-thread :transient t)
+    ("N" "Next unresolved comment" gandalf-next-unresolved :transient t)
+    ("P" "Previous unresolved comment" gandalf-previous-unresolved :transient t)
     ("TAB" "Fold section" gandalf-toggle-section)]
    ["Pull request"
     ("g" "Refresh" gandalf-refresh)
