@@ -2565,21 +2565,41 @@ On a comment, reply to its thread instead."
   (gandalf--reply-to (or (get-text-property (point) 'gandalf-thread)
                          (user-error "Not on a comment thread"))))
 
+(defconst gandalf--reply-mutation
+  (concat "mutation($id: ID!, $body: String!) {"
+          " addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body})"
+          " { comment { id } } }")
+  "GraphQL mutation replying to a review thread.")
+
 (defun gandalf--reply-to (root)
-  "Reply to the review thread whose first comment is ROOT."
+  "Reply to the review thread whose first comment is ROOT.
+The reply goes through GraphQL, like on GitHub, since the REST API
+refuses replies to outdated comments with HTTP 422.  REST is only
+used when the GraphQL id of the thread is not known."
   (let* ((buf (current-buffer))
          (number gandalf--number)
+         (thread-id (alist-get 'id (gandalf--thread-of root)))
          (ok (gandalf--after-change buf "Reply posted")))
     (let-alist root
       (gandalf--compose
        (format "Reply to %s on %s" .user.login .path)
        (lambda (text done)
          (gandalf--with-live-buffer buf
-           (gandalf--api "POST" (format "repos/%s/pulls/%d/comments/%d/replies" gandalf--repo
-                                        number .id)
-                         :body `((body . ,text))
-                         :callback (funcall ok done)
-                         :errback done)))))))
+           (if thread-id
+               (gandalf--graphql gandalf--reply-mutation
+                                 `((id . ,thread-id) (body . ,text))
+                                 :callback
+                                 (lambda (pages)
+                                   (if-let* ((errors (alist-get 'errors (car pages))))
+                                       (funcall done (mapconcat (lambda (e) (alist-get 'message e))
+                                                                errors "; "))
+                                     (funcall (funcall ok done))))
+                                 :errback done)
+             (gandalf--api "POST" (format "repos/%s/pulls/%d/comments/%d/replies" gandalf--repo
+                                          number .id)
+                           :body `((body . ,text))
+                           :callback (funcall ok done)
+                           :errback done))))))))
 
 (defun gandalf--quote (author body)
   "Return BODY by AUTHOR quoted for a reply."

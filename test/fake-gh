@@ -28,6 +28,7 @@ case "$1" in
     if [ "$2" = graphql ]; then
       case "$*" in
         *resolveReviewThread*) echo '{"data":{}}' ;;
+        *addPullRequestReviewThreadReply*) echo '{"data":{}}' ;;
         *reviewThreads*)
           if [ -n "$FAKE_GH_NO_GRAPHQL" ]; then echo "GraphQL: forbidden" >&2; exit 1; fi
           cat "$d/threads.json" ;;

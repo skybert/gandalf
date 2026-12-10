@@ -1237,6 +1237,47 @@ Binary files a/logo.png and b/logo.png differ
                 (insert "Done")
                 (gandalf-compose-send)))
             (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (and (string-match-p "addPullRequestReviewThreadReply" c)
+                                                  (string-match-p "id=PRRT_open" c)
+                                                  (string-match-p "body=Done" c)))
+                                 (gandalf-test--calls)))))
+        (kill-buffer buf)))))
+
+(defun gandalf-test--reply-to (&rest texts)
+  "Reply \"Done\" to the thread found by searching for TEXTS in turn."
+  (goto-char (point-min))
+  (dolist (text texts) (search-forward text))
+  (save-window-excursion
+    (gandalf-reply)
+    (with-current-buffer (window-buffer)
+      (insert "Done")
+      (gandalf-compose-send))))
+
+;; The REST replies endpoint answers HTTP 422 for outdated comments.
+(ert-deftest gandalf-test-reply-to-outdated ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            ;; The heading of the folded, outdated thread.
+            (gandalf-test--reply-to "Outdated comments" "bob")
+            (gandalf-test--wait
+             (lambda () (cl-some (lambda (c) (and (string-match-p "addPullRequestReviewThreadReply" c)
+                                                  (string-match-p "id=PRRT_done" c)))
+                                 (gandalf-test--calls))))
+            (should-not (cl-some (lambda (c) (string-match-p "/replies" c))
+                                 (gandalf-test--calls))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-reply-without-thread-data ()
+  "Replies fall back to REST when the GraphQL thread ids are unknown."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq gandalf--thread-info nil)
+            (gandalf-test--reply-to "Please use a constant")
+            (gandalf-test--wait
              (lambda () (cl-some (lambda (c) (string-match-p "pulls/42/comments/100/replies.*\"body\":\"Done\"" c))
                                  (gandalf-test--calls)))))
         (kill-buffer buf)))))
