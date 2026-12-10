@@ -32,6 +32,11 @@ manually.
 
 ## gandalf-list-prs
 
+<img
+  src="doc/gandalf-list-prs.png"
+  alt="list PRs"
+/>
+
 Lists all PRs that the user has created, been assigned, been asked to
 review, or has reviewed (see `gandalf-list-queries`). Hitting
 `RET` on any of these opens the PR in a dedicated buffer using
@@ -43,12 +48,31 @@ state (open, closed, merged or all).
 
 ## gandalf-view-pr
 
+<img
+  src="doc/gandalf-view-pr-desc-and-checks.png"
+  alt="view PR desc and checks"
+/>
+
 When invoked manually, prompts for a URI to a PR. Gandalf uses `gh` to
 get the actual data and renders these in a dedicated Emacs
 buffer. Hitting `g` updates the PR buffer.
 
 By default, all resolved threads are collapsed. All unresolved threads
 are fully expanded.
+
+You can jump between the different sections and code hunks using `n` and `p`:
+
+<img
+  src="doc/gandalf-view-pr-diff.png"
+  alt="view PR diff"
+/>
+
+You can add a comment just about anywhere by hitting `c`:
+
+<img
+  src="doc/gandalf-view-pr-add-comment.png"
+  alt="view PR add comment"
+/>
 
 ## gandalf-copy-uri
 
@@ -61,7 +85,7 @@ correct branch.
 # Installation
 
 Load `gandalf.el` and be sure [gh](https://cli.github.com/) is set up
-correctly, see its upstream doc.
+correctly.
 
 # Tests
 
