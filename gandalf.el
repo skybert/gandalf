@@ -47,6 +47,7 @@
 ;;       or on the whole file when on a file heading
 ;;   r   reply to the comment thread at point
 ;;   C   add a conversation comment
+;;   e   edit the pull request description
 ;;   s   submit a review (comment, approve, request changes)
 ;;   A   apply the suggested change at point
 ;;   R   resolve the comment thread at point (or unresolve it)
@@ -980,6 +981,7 @@ viewerCanUnresolve and resolvedBy.")
   "c" #'gandalf-comment
   "r" #'gandalf-reply
   "C" #'gandalf-conversation-comment
+  "e" #'gandalf-edit-description
   "s" #'gandalf-submit-review
   "A" #'gandalf-apply-suggestion
   "R" #'gandalf-toggle-resolved
@@ -1390,7 +1392,11 @@ BODY-FN the rest."
                            (if (string-blank-p (or .body ""))
                                (propertize "No description provided." 'face 'gandalf-hint)
                              (gandalf--markdown .body))
-                           "  ")))
+                           "  ")
+                          (insert "  ")
+                          (gandalf--button "Edit description" #'gandalf-edit-description
+                                           "Edit the description of this pull request")
+                          (insert "\n")))
       (insert "\n")
       (gandalf--insert-checks .statusCheckRollup)
       (gandalf--insert-reviews .reviews)
@@ -2644,6 +2650,25 @@ INITIAL is the initial text of the comment."
                       :errback done)))
      :initial initial)))
 
+(defun gandalf-edit-description ()
+  "Edit the description of the pull request."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (let* ((buf (current-buffer))
+         (n (number-to-string gandalf--number))
+         (body (or (alist-get 'body gandalf--pr) ""))
+         (ok (gandalf--after-change buf "Description updated")))
+    (gandalf--compose
+     (format "Description of #%s" n)
+     (lambda (text done)
+       (gandalf--with-live-buffer buf
+         (gandalf--gh (list "pr" "edit" n "--body-file" "-")
+                      :input text
+                      :callback (funcall ok done)
+                      :errback done)))
+     :allow-empty t
+     :initial (gandalf--normalize body))))
+
 (defun gandalf-submit-review (event)
   "Submit a review of type EVENT: \"comment\", \"approve\" or \"request-changes\"."
   (interactive (list (completing-read "Review: " '("comment" "approve" "request-changes")
@@ -3029,6 +3054,7 @@ merged unseen."
     ("c" "Comment on line/region" gandalf-comment)
     ("r" "Reply to thread" gandalf-reply)
     ("C" "Conversation comment" gandalf-conversation-comment)
+    ("e" "Edit description" gandalf-edit-description)
     ("s" "Submit review" gandalf-submit-review)
     ("A" "Apply suggestion" gandalf-apply-suggestion)
     ("R" "Resolve/unresolve thread" gandalf-toggle-resolved)]

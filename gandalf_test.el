@@ -1237,6 +1237,28 @@ Binary files a/logo.png and b/logo.png differ
                                  (gandalf-test--calls))))
         (kill-buffer buf)))))
 
+(ert-deftest gandalf-test-edit-description-button ()
+  "The [Edit description] button opens the current body and saves it with gh pr edit."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (save-window-excursion
+              (gandalf-test--push-button "Edit description")
+              (with-current-buffer (window-buffer)
+                (should gandalf-compose-mode)
+                (should (equal (buffer-string) "This PR fixes the imports.\n\nAnd prints c."))
+                (goto-char (point-max))
+                (insert " Edited.")
+                (gandalf-compose-send)))
+            (gandalf-test--wait
+             (lambda () (string-search "pr edit 42 --body-file - <This PR fixes the imports.\n\nAnd prints c. Edited.>"
+                                       (with-temp-buffer
+                                         (insert-file-contents gandalf-test--log)
+                                         (buffer-string))))))
+        (kill-buffer buf)))))
+
 (ert-deftest gandalf-test-conversation-quote-reply ()
   (gandalf-test--with-fake-gh
     (let ((buf (gandalf-test--open-pr)))
