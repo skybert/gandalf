@@ -1864,7 +1864,14 @@ know that flag, the log is fetched again without it."
     (gandalf--field "Branch" (format "%s → %s" .headRefName .baseRefName))
     (gandalf--field "Review" (gandalf--humanize .reviewDecision)
                     (gandalf--review-face .reviewDecision))
-    (gandalf--field "Checks" (gandalf--checks-summary .statusCheckRollup))
+    ;; RET anywhere on the line, not just on the counts, goes to the
+    ;; checks.  Not a button, which would hide the colours of the counts.
+    (let ((start (point)))
+      (gandalf--field "Checks" (gandalf--checks-summary .statusCheckRollup))
+      (add-text-properties start (point)
+                           '(gandalf-section-link "checks"
+                             mouse-face highlight
+                             help-echo "RET: go to the checks")))
     (gandalf--field "Changes" (format "%s %s in %d files"
                                       (propertize (format "+%d" (or .additions 0))
                                                   'face 'gandalf-good)
@@ -2097,7 +2104,7 @@ Resolved threads start folded, like on GitHub."
                                         (concat " by " by) ""))
                             'face 'gandalf-good))))
     (let ((bstart (point)))
-      (gandalf--button "Reply" (lambda () (gandalf--reply-to root))
+      (gandalf--button "Reply" (lambda () (gandalf--reply-to root (car (last thread))))
                        "Reply to this thread")
       (cond
        ((and (alist-get 'isResolved info) (alist-get 'viewerCanUnresolve info))
@@ -2304,13 +2311,29 @@ Signal a user error if `gandalf--dir' is not inside one."
                   gandalf--repo))
     root))
 
+(defun gandalf--goto-section (key)
+  "Move to the heading of the section KEY, unfolding it if folded."
+  (let ((match (save-excursion
+                 (goto-char (point-min))
+                 (text-property-search-forward
+                  'gandalf-fold key
+                  (lambda (key ov) (and ov (equal (overlay-get ov 'gandalf-section) key)))))))
+    (unless match (user-error "No %s section" key))
+    (goto-char (prop-match-beginning match))
+    (let ((ov (get-text-property (point) 'gandalf-fold)))
+      (when (overlay-get ov 'invisible)
+        (gandalf-toggle-section)))))
+
 (defun gandalf-visit ()
-  "Show the commit or check log at point, or visit the file at point."
+  "Show the commit or check log at point, or visit the file at point.
+On the checks summary in the header, go to the checks section."
   (interactive nil gandalf-pr-mode)
   (let ((commit (get-text-property (point) 'gandalf-commit))
-        (check (get-text-property (point) 'gandalf-check)))
+        (check (get-text-property (point) 'gandalf-check))
+        (section (get-text-property (point) 'gandalf-section-link)))
     (cond (commit (gandalf--open-commit commit))
           (check (gandalf--open-check check))
+          (section (gandalf--goto-section section))
           (t (gandalf-visit-file)))))
 
 (defun gandalf-visit-file ()
@@ -2562,8 +2585,9 @@ On a comment, reply to its thread instead."
   "Reply to the comment thread at point."
   (interactive nil gandalf-pr-mode)
   (gandalf--ensure-loaded)
-  (gandalf--reply-to (or (get-text-property (point) 'gandalf-thread)
-                         (user-error "Not on a comment thread"))))
+  (let ((root (or (get-text-property (point) 'gandalf-thread)
+                  (user-error "Not on a comment thread"))))
+    (gandalf--reply-to root (or (get-text-property (point) 'gandalf-comment) root))))
 
 (defconst gandalf--reply-mutation
   (concat "mutation($id: ID!, $body: String!) {"
@@ -2571,8 +2595,9 @@ On a comment, reply to its thread instead."
           " { comment { id } } }")
   "GraphQL mutation replying to a review thread.")
 
-(defun gandalf--reply-to (root)
+(defun gandalf--reply-to (root &optional quoted)
   "Reply to the review thread whose first comment is ROOT.
+The reply starts with the comment QUOTED, if given, quoted.
 The reply goes through GraphQL, like on GitHub, since the REST API
 refuses replies to outdated comments with HTTP 422.  REST is only
 used when the GraphQL id of the thread is not known."
@@ -2599,13 +2624,19 @@ used when the GraphQL id of the thread is not known."
                                           number .id)
                            :body `((body . ,text))
                            :callback (funcall ok done)
-                           :errback done))))))))
+                           :errback done))))
+       :initial (when quoted
+                  (gandalf--quote (alist-get 'login (alist-get 'user quoted))
+                                  (alist-get 'body quoted)))))))
 
 (defun gandalf--quote (author body)
-  "Return BODY by AUTHOR quoted for a reply."
+  "Return BODY by AUTHOR quoted for a reply.
+Every line of BODY is quoted, and the result ends with a blank line,
+so point goes on the line after it."
   (concat "> @" (or author "ghost") " wrote:\n"
           (mapconcat (lambda (l) (if (string-empty-p l) ">" (concat "> " l)))
-                     (split-string (string-trim (gandalf--normalize body)) "\n")
+                     (split-string (string-trim (gandalf--normalize body))
+                                   "\r\n\\|[\r\n]")
                      "\n")
           "\n\n"))
 

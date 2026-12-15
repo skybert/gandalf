@@ -199,6 +199,29 @@ Binary files a/logo.png and b/logo.png differ
     (should (equal (get-text-property 2 'line-prefix log) "10:00:02 "))
     (should (equal (get-text-property 5 'line-prefix log) "         "))))
 
+(ert-deftest gandalf-test-checks-summary-link ()
+  "RET on the checks summary in the header goes to the checks section."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            ;; Fold the section, so the jump has to unfold it.
+            (push "checks" gandalf--folded)
+            (gandalf--render)
+            (goto-char (point-min))
+            (re-search-forward "^Checks +\\(1 failed\\)")
+            ;; The counts keep their colours.
+            (should (eq (get-text-property (match-beginning 1) 'face) 'gandalf-bad))
+            ;; RET works anywhere on the line: label, counts and line end.
+            (dolist (pos (list (line-beginning-position) (match-beginning 1) (line-end-position)))
+              (goto-char pos)
+              (gandalf-visit)
+              (should (looking-at-p "Checks (3)"))
+              (should-not (member "checks" gandalf--folded)))
+            (forward-line 1)
+            (should-not (invisible-p (point))))
+        (kill-buffer buf)))))
+
 (ert-deftest gandalf-test-checks-section ()
   (gandalf-test--with-fake-gh
     (let ((buf (gandalf-test--open-pr)))
@@ -1234,6 +1257,8 @@ Binary files a/logo.png and b/logo.png differ
                 (should gandalf-compose-mode)
                 (should (eq (key-binding (kbd "C-c C-c")) #'gandalf-compose-send))
                 (should (eq (key-binding (kbd "C-c C-k")) #'gandalf-compose-cancel))
+                (should (string-prefix-p "> @carol wrote:\n> Agreed\n" (buffer-string)))
+                (erase-buffer)
                 (insert "Done")
                 (gandalf-compose-send)))
             (gandalf-test--wait
@@ -1250,8 +1275,56 @@ Binary files a/logo.png and b/logo.png differ
   (save-window-excursion
     (gandalf-reply)
     (with-current-buffer (window-buffer)
+      (erase-buffer)
       (insert "Done")
       (gandalf-compose-send))))
+
+(ert-deftest gandalf-test-reply-quotes-comment ()
+  "A reply starts with the comment at point quoted, then a blank line."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Agreed")
+            (save-window-excursion
+              (gandalf-reply)
+              (with-current-buffer (window-buffer)
+                (should (equal (buffer-string) "> @carol wrote:\n> Agreed\n\n"))
+                (should (eobp))
+                (should (bolp))
+                (set-buffer-modified-p nil)
+                (kill-buffer))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-reply-quotes-multi-line-comment ()
+  "Every line of a multi-line comment is quoted, then a blank line."
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (search-forward "Println(msg)")
+            (save-window-excursion
+              (gandalf-reply)
+              (with-current-buffer (window-buffer)
+                (should (equal (buffer-string)
+                               (concat "> @alice wrote:\n"
+                                       "> Please use a constant\n"
+                                       "> ```suggestion\n"
+                                       "> \tfmt.Println(msg)\n"
+                                       "> ```\n\n")))
+                (should (eobp))
+                (should (bolp))
+                (set-buffer-modified-p nil)
+                (kill-buffer))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-quote ()
+  "Quoting handles blank lines and any line ending."
+  (should (equal (gandalf--quote "bob" "one\r\ntwo\n\nthree\rfour\n")
+                 "> @bob wrote:\n> one\n> two\n>\n> three\n> four\n\n"))
+  (should (equal (gandalf--quote nil nil) "> @ghost wrote:\n>\n\n")))
 
 ;; The REST replies endpoint answers HTTP 422 for outdated comments.
 (ert-deftest gandalf-test-reply-to-outdated ()
