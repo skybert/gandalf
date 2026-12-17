@@ -1173,11 +1173,33 @@ fetched alongside; if that fails the raw markdown is shown."
 (defun gandalf--shr-tag-div (dom)
   "Render the div element DOM; GitHub wraps highlighted code in one."
   (let ((class (or (dom-attr dom 'class) "")))
-    (if (and (string-match "\\bhighlight-source-\\([[:alnum:]+#_-]+\\)" class)
-             (dom-by-tag dom 'pre))
-        (gandalf--shr-code-block (gandalf--dom-text (car (dom-by-tag dom 'pre)))
-                                 (match-string 1 class))
-      (shr-tag-div dom))))
+    (cond
+     ((string-match-p "\\bjs-suggested-changes-blob\\b" class)
+      (gandalf--shr-suggested-changes dom))
+     ((and (string-match "\\bhighlight-source-\\([[:alnum:]+#_-]+\\)" class)
+           (dom-by-tag dom 'pre))
+      (gandalf--shr-code-block (gandalf--dom-text (car (dom-by-tag dom 'pre)))
+                               (match-string 1 class)))
+     (t (shr-tag-div dom)))))
+
+(defun gandalf--shr-suggested-changes (dom)
+  "Render DOM, GitHub's diff table for a suggested change."
+  (shr-ensure-newline)
+  (insert (propertize "Suggested change:" 'face 'gandalf-hint) "\n")
+  (let ((start (point)))
+    (dolist (td (dom-by-tag dom 'td))
+      (let ((class (or (dom-attr td 'class) "")))
+        (when (string-match-p "\\bblob-code-inner\\b" class)
+          (let ((text (string-trim-right (gandalf--dom-text td) "\n+")))
+            (insert
+             (cond ((string-match-p "\\bblob-code-deletion\\b" class)
+                    (propertize (concat "-" text) 'face 'gandalf-diff-removed))
+                   ((string-match-p "\\bblob-code-addition\\b" class)
+                    (propertize (concat "+" text) 'face 'gandalf-suggestion))
+                   (t (concat " " text)))
+             "\n")))))
+    (add-face-text-property start (point) 'fixed-pitch t))
+  (shr-ensure-newline))
 
 (defun gandalf--shr-tag-input (dom)
   "Render the input element DOM, as used for task list checkboxes."

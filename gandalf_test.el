@@ -990,6 +990,24 @@ Binary files a/logo.png and b/logo.png differ
     (should (string-match-p "☑ done" out))
     (should (string-match-p "☐ todo" out))))
 
+(ert-deftest gandalf-test-render-html-suggested-changes ()
+  ;; The shape GitHub uses in `body_html' of review comments.
+  (let ((out (gandalf--render-html
+              (concat "<p>Why not this?</p>"
+                      "<div class=\"my-2 border js-suggested-changes-blob diff-view\">"
+                      "<div class=\"f6 p-2\"><div class=\"flex-auto\">Suggested change</div></div>"
+                      "<div class=\"blob-wrapper\"><table><tbody>"
+                      "<tr><td class=\"blob-num blob-num-deletion\" data-line-number=\"42\"></td>"
+                      "<td class=\"blob-code-inner blob-code-deletion\"><span class=\"x\">old </span>line</td></tr>"
+                      "<tr><td class=\"blob-num blob-num-addition\" data-line-number=\"42\"></td>"
+                      "<td class=\"blob-code-inner blob-code-addition\"><span class=\"x\">new </span>line</td></tr>"
+                      "</tbody></table></div><div class=\"js-apply-changes\"></div></div>"))))
+    (should (string-match-p "Why not this\\?\n+Suggested change:\n-old line\n\\+new line" out))
+    (should (memq 'gandalf-diff-removed
+                  (ensure-list (get-text-property (string-search "-old" out) 'face out))))
+    (should (memq 'gandalf-suggestion
+                  (ensure-list (get-text-property (string-search "+new" out) 'face out))))))
+
 (ert-deftest gandalf-test-markdown-fallback ()
   (let ((gandalf--html nil))
     (should (equal (gandalf--markdown "plain **text**\r\n") "plain **text**")))
