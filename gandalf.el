@@ -552,6 +552,43 @@ or nil if STRING is not a pull request reference."
     ((or "REVIEW_REQUIRED" "PENDING") 'gandalf-pending)
     (_ 'default)))
 
+(defun gandalf--reviewer-states (reviews)
+  "Return an alist of (LOGIN . STATE) from REVIEWS, in order of first review.
+STATE is each reviewer's latest approval, change request or
+dismissal; comment-only reviews do not change it."
+  (let (states)
+    (dolist (r reviews)
+      (let-alist r
+        (when (and .author.login
+                   (member .state '("APPROVED" "CHANGES_REQUESTED" "DISMISSED")))
+          (setf (alist-get .author.login states nil 'remove #'equal) .state))))
+    (nreverse states)))
+
+(defun gandalf--review-summary (decision reviews)
+  "Return the review DECISION with who approved or requested changes.
+REVIEWS are the reviews of the pull request."
+  (let* ((states (gandalf--reviewer-states reviews))
+         (parts
+          (delq nil
+                (mapcar
+                 (lambda (state)
+                   (when-let* ((logins (mapcar #'car (cl-remove-if-not
+                                                      (lambda (s) (equal (cdr s) state))
+                                                      states))))
+                     (concat (propertize (concat (gandalf--humanize state) " by ")
+                                         'face (gandalf--review-face state))
+                             (mapconcat #'gandalf--user-link logins ", "))))
+                 '("APPROVED" "CHANGES_REQUESTED")))))
+    (cond
+     ((and (member decision '("APPROVED" "CHANGES_REQUESTED")) parts)
+      (string-join parts "; "))
+     ((or decision parts)
+      (let ((d (and decision (not (string-empty-p decision))
+                    (propertize (gandalf--humanize decision)
+                                'face (gandalf--review-face decision))))
+            (p (and parts (string-join parts "; "))))
+        (if (and d p) (concat d ", " p) (or d p)))))))
+
 (defun gandalf--humanize (s)
   "Turn an enum string S such as CHANGES_REQUESTED into readable text."
   (if (or (null s) (string-empty-p s))
@@ -1611,13 +1648,34 @@ It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
 
 (defun gandalf--user-link (login)
   "Return LOGIN as a button opening the user's GitHub profile."
-  (let ((url (format "%s/%s" (gandalf--web-base) (url-hexify-string login))))
-    (make-text-button (copy-sequence login) nil
-                      'face 'gandalf-button
-                      'follow-link t
-                      'help-echo (concat "Open " url)
-                      'gandalf-uri url
-                      'action (lambda (_) (browse-url url)))))
+  (gandalf--web-link login (format "%s/%s" (gandalf--web-base) (url-hexify-string login))))
+
+(defun gandalf--web-link (text url)
+  "Return TEXT as a button opening URL in a browser."
+  (make-text-button (copy-sequence text) nil
+                    'face 'gandalf-button
+                    'follow-link t
+                    'help-echo (concat "Open " url)
+                    'gandalf-uri url
+                    'action (lambda (_) (browse-url url))))
+
+(defun gandalf--reviewer-link (request)
+  "Return the reviewer of review REQUEST as a link to them on GitHub.
+REQUEST is a user with a login or a team with a slug, which may
+be prefixed with the organization as ORG/SLUG."
+  (let-alist request
+    (cond
+     (.login (gandalf--user-link .login))
+     (.slug
+      (let* ((parts (split-string .slug "/"))
+             (org (cond ((cdr parts) (car parts))
+                        (.organization.login)
+                        (t (car (split-string (or gandalf--repo "") "/")))))
+             (team (car (last parts))))
+        (gandalf--web-link (if (cdr parts) .slug (or .name .slug))
+                           (format "%s/orgs/%s/teams/%s" (gandalf--web-base)
+                                   (url-hexify-string org) (url-hexify-string team)))))
+     (t (or .name "")))))
 
 (defun gandalf--checks-summary (rollup)
   "Summarize the status check ROLLUP, or return nil if there are none."
@@ -1884,8 +1942,7 @@ know that flag, the log is fetched again without it."
                            (_ 'gandalf-bad)))
     (gandalf--field "Author" (and .author.login (gandalf--user-link .author.login)))
     (gandalf--field "Branch" (format "%s → %s" .headRefName .baseRefName))
-    (gandalf--field "Review" (gandalf--humanize .reviewDecision)
-                    (gandalf--review-face .reviewDecision))
+    (gandalf--field "Review" (gandalf--review-summary .reviewDecision .reviews))
     ;; RET anywhere on the line, not just on the counts, goes to the
     ;; checks.  Not a button, which would hide the colours of the counts.
     (let ((start (point)))
@@ -1901,9 +1958,7 @@ know that flag, the log is fetched again without it."
                                                   'face 'gandalf-bad)
                                       (or .changedFiles (length gandalf--files))))
     (gandalf--field "Requested"
-                    (string-join (mapcar (lambda (r) (let-alist r (or .login .slug .name)))
-                                         .reviewRequests)
-                                 ", "))
+                    (mapconcat #'gandalf--reviewer-link .reviewRequests ", "))
     (gandalf--field "Labels" (string-join (mapcar (lambda (l) (alist-get 'name l)) .labels)
                                           ", "))
     (gandalf--field "Updated" (gandalf--ago .updatedAt) 'gandalf-hint)

@@ -167,6 +167,48 @@ Binary files a/logo.png and b/logo.png differ
   (should (eq (gandalf--review-face "CHANGES_REQUESTED") 'gandalf-bad))
   (should (eq (gandalf--review-face "") 'default)))
 
+(ert-deftest gandalf-test-review-summary ()
+  (cl-flet ((review (login state) `((author (login . ,login)) (state . ,state))))
+    (let ((reviews (list (review "alice" "CHANGES_REQUESTED")
+                         (review "bob" "APPROVED")
+                         (review "alice" "APPROVED")
+                         (review "alice" "COMMENTED")
+                         (review "carol" "APPROVED")
+                         (review "carol" "DISMISSED")
+                         (review "dave" "CHANGES_REQUESTED"))))
+      (should (equal (gandalf--reviewer-states reviews)
+                     '(("alice" . "APPROVED") ("bob" . "APPROVED")
+                       ("carol" . "DISMISSED") ("dave" . "CHANGES_REQUESTED"))))
+      (let ((out (gandalf--review-summary "CHANGES_REQUESTED" reviews)))
+        (should (equal (substring-no-properties out)
+                       "approved by alice, bob; changes requested by dave"))
+        (should (eq (get-text-property 0 'face out) 'gandalf-good))
+        (should (get-text-property (string-search "bob" out) 'button out))))
+    (should (equal (substring-no-properties
+                    (gandalf--review-summary "REVIEW_REQUIRED" (list (review "bob" "APPROVED"))))
+                   "review required, approved by bob"))
+    (should (equal (substring-no-properties (gandalf--review-summary "APPROVED" nil))
+                   "approved"))
+    (should (null (gandalf--review-summary nil nil)))))
+
+(ert-deftest gandalf-test-reviewer-link ()
+  (let ((gandalf--pr '((url . "https://github.example/acme/app/pull/1")))
+        (gandalf--repo "acme/app"))
+    (let ((user (gandalf--reviewer-link '((login . "bob")))))
+      (should (equal (substring-no-properties user) "bob"))
+      (should (equal (get-text-property 0 'gandalf-uri user) "https://github.example/bob")))
+    (let ((team (gandalf--reviewer-link '((slug . "core") (name . "Core team")))))
+      (should (equal (substring-no-properties team) "Core team"))
+      (should (equal (get-text-property 0 'gandalf-uri team)
+                     "https://github.example/orgs/acme/teams/core")))
+    (should (equal (get-text-property 0 'gandalf-uri
+                                      (gandalf--reviewer-link '((slug . "other/devs"))))
+                   "https://github.example/orgs/other/teams/devs"))
+    (should (equal (get-text-property 0 'gandalf-uri
+                                      (gandalf--reviewer-link
+                                       '((slug . "devs") (organization (login . "corp")))))
+                   "https://github.example/orgs/corp/teams/devs"))))
+
 (ert-deftest gandalf-test-checks-summary ()
   (should (null (gandalf--checks-summary nil)))
   (should (equal (substring-no-properties
