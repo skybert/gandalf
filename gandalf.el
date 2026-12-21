@@ -52,6 +52,7 @@
 ;;   s   submit a review (comment, approve, request changes)
 ;;   A   apply the suggested change at point
 ;;   R   resolve the comment thread at point (or unresolve it)
+;;   +   react with an emoji to the comment at point, or the PR
 ;;   w   copy the web URI of the thing at point (comment, line, PR)
 ;;   M   merge the pull request, when it is ready to be merged
 ;;   v   request reviewers, including agents such as @copilot
@@ -199,6 +200,10 @@ diff.  Be concise.  Here is the pull request:\n"
   "Face for the replacement lines of a suggested change.")
 (defface gandalf-hint '((t :inherit shadow :slant italic))
   "Face for hints and secondary information.")
+(defface gandalf-reaction '((t :inherit shadow))
+  "Face for reactions on comments.")
+(defface gandalf-reaction-mine '((t :inherit (bold link) :underline nil))
+  "Face for reactions you have made yourself.")
 (defface gandalf-good '((t :inherit success))
   "Face for approvals and passing checks.")
 (defface gandalf-bad '((t :inherit error))
@@ -455,6 +460,35 @@ for.  HOST is the GitHub host.  Other KEYS are as for `gandalf--gh'."
 }"
   "GraphQL query for the review threads of a pull request.")
 
+(defconst gandalf--reactions-query
+  "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id reactionGroups { ...R }
+      comments(last: 100) { nodes { id reactionGroups { ...R } } }
+      reviews(last: 100) { nodes { id reactionGroups { ...R } } }
+      reviewThreads(first: 100) {
+        nodes { comments(first: 100) { nodes { id reactionGroups { ...R } } } }
+      }
+    }
+  }
+}
+fragment R on ReactionGroup {
+  content viewerHasReacted
+  reactors(first: 10) { totalCount nodes { ... on User { login } ... on Bot { login } } }
+}"
+  "GraphQL query for the reactions on a pull request and its comments.")
+
+(defconst gandalf--add-reaction-mutation
+  "mutation($id: ID!, $content: ReactionContent!) {
+  addReaction(input: {subjectId: $id, content: $content}) { reaction { content } } }"
+  "GraphQL mutation adding a reaction.")
+
+(defconst gandalf--remove-reaction-mutation
+  "mutation($id: ID!, $content: ReactionContent!) {
+  removeReaction(input: {subjectId: $id, content: $content}) { reaction { content } } }"
+  "GraphQL mutation removing a reaction.")
+
 (cl-defun gandalf--graphql (query variables &rest keys &key paginate callback
                                   (host gandalf--host) &allow-other-keys)
   "Run the GraphQL QUERY with VARIABLES, an alist, via `gh api graphql'.
@@ -492,6 +526,23 @@ It maps the database id of each thread's first comment to the thread."
           (let ((first (car (let-alist th .comments.nodes))))
             (when-let* ((id (alist-get 'databaseId first)))
               (puthash id th table))))))
+    table))
+
+(defun gandalf--reaction-table (pages)
+  "Return a table mapping node ids to reaction groups in the GraphQL result PAGES."
+  (let ((table (make-hash-table :test 'equal)))
+    (dolist (page pages)
+      (let-alist page
+        (when .errors
+          (error "%s" (mapconcat (lambda (e) (alist-get 'message e)) .errors "; ")))
+        (let-alist .data.repository.pullRequest
+          (let ((nodes (append (list `((id . ,.id) (reactionGroups . ,.reactionGroups)))
+                               .comments.nodes .reviews.nodes
+                               (mapcan (lambda (th) (copy-sequence (let-alist th .comments.nodes)))
+                                       .reviewThreads.nodes))))
+            (dolist (n nodes)
+              (when-let* ((id (alist-get 'id n)))
+                (puthash id (alist-get 'reactionGroups n) table)))))))
     table))
 
 ;;;; Small helpers
@@ -997,6 +1048,8 @@ The data has the keys id, isResolved, viewerCanResolve,
 viewerCanUnresolve and resolvedBy.")
 (defvar-local gandalf--html nil
   "Hash table mapping markdown bodies to the HTML GitHub rendered them as.")
+(defvar-local gandalf--reactions nil
+  "Hash table mapping GraphQL node ids to their reaction groups.")
 
 (defconst gandalf--full-media-type "application/vnd.github.full+json"
   "Media type making the REST API include rendered `body_html'.")
@@ -1005,7 +1058,7 @@ viewerCanUnresolve and resolvedBy.")
   (concat "number,title,body,author,state,isDraft,url,headRefName,headRefOid,"
           "baseRefName,reviewDecision,mergeable,mergeStateStatus,additions,deletions,changedFiles,"
           "reviewRequests,reviews,comments,labels,statusCheckRollup,createdAt,"
-          "updatedAt,headRepository,headRepositoryOwner,commits")
+          "updatedAt,headRepository,headRepositoryOwner,commits,id")
   "Fields requested from `gh pr view'.")
 
 (defvar-keymap gandalf-pr-mode-map
@@ -1025,6 +1078,7 @@ viewerCanUnresolve and resolvedBy.")
   "s" #'gandalf-submit-review
   "A" #'gandalf-apply-suggestion
   "R" #'gandalf-toggle-resolved
+  "+" #'gandalf-react
   "v" #'gandalf-request-review
   "V" #'gandalf-agent-review
   "k" #'gandalf-checkout
@@ -1040,6 +1094,7 @@ viewerCanUnresolve and resolvedBy.")
 \\{gandalf-pr-mode-map}"
   (setq-local revert-buffer-function (lambda (&rest _) (gandalf-refresh)))
   (setq-local truncate-lines t)
+  (add-hook 'post-command-hook #'gandalf--show-reactors nil t)
   (add-to-invisibility-spec '(gandalf-fold . t)))
 
 ;;;###autoload
@@ -1077,8 +1132,8 @@ fetched alongside; if that fails the raw markdown is shown."
          (n (number-to-string gandalf--number))
          (base (format "repos/%s" gandalf--repo))
          (html (and gandalf-render-markdown t))
-         (results (make-vector 7 nil))
-         (pending (if html 7 4))
+         (results (make-vector 8 nil))
+         (pending (if html 8 5))
          failed)
     (setq mode-line-process " loading…")
     (force-mode-line-update)
@@ -1099,6 +1154,7 @@ fetched alongside; if that fails the raw markdown is shown."
                                                   (append (aref results 4) (aref results 5))))
                              gandalf--thread-info (or (aref results 6)
                                                       (make-hash-table :test 'eql))
+                             gandalf--reactions (aref results 7)
                              mode-line-process nil)
                        (gandalf--render)))))
                (fail (msg)
@@ -1144,7 +1200,11 @@ fetched alongside; if that fails the raw markdown is shown."
                           `((owner . ,owner) (name . ,name) (number . ,gandalf--number))
                           :paginate t
                           :callback (lambda (pages) (done 6 (gandalf--thread-table pages)))
-                          :errback (optional 6 "thread resolution state"))))))
+                          :errback (optional 6 "thread resolution state"))
+        (gandalf--graphql gandalf--reactions-query
+                          `((owner . ,owner) (name . ,name) (number . ,gandalf--number))
+                          :callback (lambda (pages) (done 7 (gandalf--reaction-table pages)))
+                          :errback (optional 7 "reactions"))))))
 
 (defun gandalf--body-key (body)
   "Return the key BODY is looked up by in `gandalf--html'."
@@ -1384,6 +1444,11 @@ HELP is shown as its tooltip."
                       'help-echo (or help label)
                       'action (lambda (_) (funcall action))))
 
+(defun gandalf--react-button ()
+  "Insert a button adding a reaction to the comment or review it is in."
+  (insert " ")
+  (gandalf--button "React" #'gandalf--react-at-point "Add or remove a reaction"))
+
 (defun gandalf--gutter (old new)
   "Return the line number gutter for OLD and NEW line numbers."
   (when gandalf-show-line-numbers
@@ -1442,6 +1507,7 @@ BODY-FN the rest."
 
 (defun gandalf--render ()
   "Redisplay the pull request from the buffer's data."
+  (add-hook 'post-command-hook #'gandalf--show-reactors nil t)
   (let ((inhibit-read-only t)
         (positions (gandalf--save-positions)))
     (delete-all-overlays)
@@ -1455,9 +1521,13 @@ BODY-FN the rest."
                                (propertize "No description provided." 'face 'gandalf-hint)
                              (gandalf--markdown .body))
                            "  ")
+                          (gandalf--insert-reactions .id "  ")
                           (insert "  ")
                           (gandalf--button "Edit description" #'gandalf-edit-description
                                            "Edit the description of this pull request")
+                          (insert " ")
+                          (gandalf--button "React" #'gandalf--react-at-point
+                                           "Add or remove a reaction on the pull request")
                           (insert "\n")))
       (insert "\n")
       (gandalf--insert-checks .statusCheckRollup)
@@ -2008,13 +2078,18 @@ the branch up to date if the base branch requires that."
                 (lambda ()
                   (unless (string-blank-p (or .body ""))
                     (gandalf--insert-indented (gandalf--markdown .body) "    ")
+                    (gandalf--insert-reactions .id "    ")
                     (insert "    ")
                     (let ((author .author.login) (body .body))
                       (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
                                        "Reply, quoting this review"))
+                    (gandalf--react-button)
                     (insert "\n"))))
                (when .url
-                 (put-text-property start (point) 'gandalf-uri .url)))))))
+                 (put-text-property start (point) 'gandalf-uri .url))
+               (when .id
+                 (put-text-property start (point) 'gandalf-reaction-subject
+                                    (cons .id (format "%s's review" (or .author.login "ghost"))))))))))
       (insert "\n"))))
 
 (defun gandalf--insert-conversation (comments)
@@ -2033,13 +2108,18 @@ the branch up to date if the base branch requires that."
                       " " (propertize (gandalf--ago .createdAt) 'face 'gandalf-hint) "\n"))
             (lambda ()
               (gandalf--insert-indented (gandalf--markdown .body) "    ")
+              (gandalf--insert-reactions .id "    ")
               (insert "    ")
               (let ((author .author.login) (body .body))
                 (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
                                  "Reply, quoting this comment"))
+              (gandalf--react-button)
               (insert "\n")))
            (when .url
-             (put-text-property start (point) 'gandalf-uri .url)))))
+             (put-text-property start (point) 'gandalf-uri .url))
+           (when .id
+             (put-text-property start (point) 'gandalf-reaction-subject
+                                (cons .id (format "%s's comment" (or .author.login "ghost"))))))))
      (insert "  ")
      (gandalf--button "Add comment" #'gandalf-conversation-comment
                       "Add a comment to the conversation")
@@ -2221,6 +2301,13 @@ Resolved threads start folded, like on GitHub."
                  ""))
        prefix)
       (gandalf--insert-indented (gandalf--markdown .body .body_html) prefix)
+      (when .node_id
+        (let ((line (gandalf--reactions-line .node_id))
+              (bstart (point)))
+          (when line (insert line " "))
+          (gandalf--button "React" #'gandalf--react-at-point "Add or remove a reaction on this comment")
+          (insert "\n")
+          (add-text-properties bstart (point) (list 'line-prefix prefix 'wrap-prefix prefix))))
       (when suggestions
         (gandalf--insert-indented
          (propertize (substitute-command-keys
@@ -2230,7 +2317,10 @@ Resolved threads start folded, like on GitHub."
                         "Suggested change: \\[gandalf-apply-suggestion] to apply"))
                      'face 'gandalf-hint)
          prefix))
-      (add-text-properties start (point) (list 'gandalf-comment comment)))))
+      (add-text-properties start (point) (list 'gandalf-comment comment))
+      (when .node_id
+        (put-text-property start (point) 'gandalf-reaction-subject
+                           (cons .node_id (format "%s's comment" (or .user.login "ghost"))))))))
 
 (defun gandalf--fontify-body (body)
   "Return comment BODY with suggestion blocks highlighted."
@@ -2835,6 +2925,169 @@ INITIAL is the initial text of the comment."
                       :errback done)))
      :allow-empty (equal event "approve"))))
 
+;;;; Reactions
+
+(defconst gandalf--reaction-emojis
+  '(("THUMBS_UP" "👍" "thumbs up +1")
+    ("THUMBS_DOWN" "👎" "thumbs down -1")
+    ("LAUGH" "😄" "laugh")
+    ("HOORAY" "🎉" "hooray")
+    ("CONFUSED" "😕" "confused")
+    ("HEART" "❤️" "heart")
+    ("ROCKET" "🚀" "rocket")
+    ("EYES" "👀" "eyes"))
+  "The reactions GitHub offers: (CONTENT EMOJI NAME).")
+
+(add-to-list 'completion-category-defaults
+             '(gandalf-reaction (styles basic substring flex)))
+
+(defun gandalf--reaction-emoji (content)
+  "Return the emoji for the reaction CONTENT, such as ROCKET."
+  (or (cadr (assoc content gandalf--reaction-emojis)) content))
+
+(defun gandalf--reaction-groups (id)
+  "Return the reaction groups of the node ID that someone has reacted with."
+  (cl-remove-if (lambda (g) (zerop (or (let-alist g .reactors.totalCount) 0)))
+                (and id gandalf--reactions (gethash id gandalf--reactions))))
+
+(defun gandalf--reactions-line (id)
+  "Return the reactions on node ID as a line of buttons, or nil if there are none.
+Each button toggles your own reaction of that kind."
+  (when-let* ((groups (gandalf--reaction-groups id)))
+    (mapconcat
+     (lambda (g)
+       (let-alist g
+         (let* ((emoji (or (cadr (assoc .content gandalf--reaction-emojis)) .content))
+                (logins (delq nil (mapcar (lambda (n) (alist-get 'login n)) .reactors.nodes)))
+                (more (- .reactors.totalCount (length logins)))
+                (who (format "%s %s%s" emoji (string-join logins ", ")
+                             (if (> more 0) (format " and %d more" more) "")))
+                (content .content))
+           (make-text-button
+            (format "%s %d" emoji .reactors.totalCount) nil
+            'face (if .viewerHasReacted 'gandalf-reaction-mine 'gandalf-reaction)
+            'follow-link t
+            'gandalf-reactors who
+            'help-echo #'gandalf--reactors-help-echo
+            'action (lambda (_) (gandalf--toggle-reaction id content))))))
+     groups "  ")))
+
+(defvar-local gandalf--last-reactors nil
+  "The reactors last shown by `gandalf--show-reactors'.")
+
+(defun gandalf--show-reactors ()
+  "Show who made the reaction at point in the echo area.
+Run from `post-command-hook' in `gandalf-pr-mode'."
+  (let ((who (get-text-property (point) 'gandalf-reactors)))
+    (when (and who (not (eq who gandalf--last-reactors)))
+      (gandalf--echo-reactors who))
+    (setq gandalf--last-reactors who)))
+
+(defun gandalf--echo-reactors (who)
+  "Show WHO, the people behind a reaction, in the echo area."
+  (unless (or (active-minibuffer-window) cursor-in-echo-area)
+    (let ((message-log-max nil))
+      (message "%s" who))))
+
+(defun gandalf--reactors-help-echo (_window object pos)
+  "Show who made the reaction at POS in OBJECT when the mouse is over it.
+The names go in the echo area, not a tooltip.  This runs during
+redisplay, where a message may be lost, so it is shown right after."
+  (when-let* ((who (get-text-property pos 'gandalf-reactors
+                                      (if (bufferp object) object (current-buffer)))))
+    (run-at-time 0 nil #'gandalf--echo-reactors who)
+    nil))
+
+(defun gandalf--insert-reactions (id prefix)
+  "Insert the reactions on node ID, if any, displayed with PREFIX."
+  (when-let* ((line (gandalf--reactions-line id)))
+    (gandalf--insert-indented line prefix)))
+
+(defun gandalf--reaction-subject ()
+  "Return (ID . DESCRIPTION) of what a reaction at point goes on.
+That is the comment or review at point, or else the pull request."
+  (or (get-text-property (point) 'gandalf-reaction-subject)
+      ;; On a thread's own buttons, react to its first comment.
+      (when-let* ((root (get-text-property (point) 'gandalf-thread))
+                  (id (alist-get 'node_id root)))
+        (cons id (format "%s's comment" (or (let-alist root .user.login) "ghost"))))
+      (cons (or (alist-get 'id gandalf--pr)
+                (user-error "The pull request id is not known; try g"))
+            "the pull request")))
+
+(defun gandalf--toggle-reaction (id content)
+  "Add the reaction CONTENT to node ID, or remove it if you have already made it."
+  (let* ((mine (cl-find-if (lambda (g) (and (equal (alist-get 'content g) content)
+                                            (alist-get 'viewerHasReacted g)))
+                           (gandalf--reaction-groups id)))
+         (emoji (cadr (assoc content gandalf--reaction-emojis)))
+         (buf (current-buffer)))
+    (gandalf--graphql (if mine gandalf--remove-reaction-mutation gandalf--add-reaction-mutation)
+                      `((id . ,id) (content . ,content))
+                      :callback
+                      (lambda (pages)
+                        (let-alist (car pages)
+                          (when .errors
+                            (error "%s" (mapconcat (lambda (e) (alist-get 'message e))
+                                                   .errors "; "))))
+                        (gandalf--message "%s %s" (if mine "Removed" "Reacted with") emoji)
+                        (gandalf--with-live-buffer buf
+                          (gandalf--refresh-reactions))))))
+
+(defun gandalf--refresh-reactions ()
+  "Fetch the reactions again and redisplay the pull request."
+  (let ((buf (current-buffer)))
+    (pcase-let ((`(,owner ,name) (split-string gandalf--repo "/")))
+      (gandalf--graphql gandalf--reactions-query
+                        `((owner . ,owner) (name . ,name) (number . ,gandalf--number))
+                        :callback (lambda (pages)
+                                    (gandalf--with-live-buffer buf
+                                      (setq gandalf--reactions (gandalf--reaction-table pages))
+                                      (gandalf--render)))))))
+
+(defun gandalf--react-at-point ()
+  "Run `gandalf-react' interactively, for buttons."
+  (call-interactively #'gandalf-react))
+
+(defun gandalf-react (id content)
+  "Toggle your reaction CONTENT on node ID.
+Interactively, react to the comment or review at point, or to the
+pull request itself elsewhere, choosing the emoji.  Choosing one you
+have already reacted with removes it, like on GitHub."
+  (interactive
+   (progn
+     (gandalf--ensure-loaded)
+     (pcase-let* ((`(,id . ,what) (gandalf--reaction-subject))
+                  (mine (mapcar (lambda (g) (alist-get 'content g))
+                                (cl-remove-if-not (lambda (g) (alist-get 'viewerHasReacted g))
+                                                  (gandalf--reaction-groups id))))
+                  (choices (mapcar (pcase-lambda (`(,content ,_emoji ,name))
+                                     (cons name content))
+                                   gandalf--reaction-emojis))
+                  (annotate (lambda (name)
+                              (when (member (cdr (assoc name choices)) mine)
+                                "  (remove)")))
+                  (choice (completing-read
+                           (format "React to %s: " what)
+                           (lambda (string pred action)
+                             (if (eq action 'metadata)
+                                 `(metadata (category . gandalf-reaction)
+                                            (display-sort-function . identity)
+                                            (affixation-function
+                                             . ,(lambda (names)
+                                                  (mapcar (lambda (name)
+                                                            (list name
+                                                                  (concat (gandalf--reaction-emoji
+                                                                           (cdr (assoc name choices)))
+                                                                          " ")
+                                                                  (or (funcall annotate name) "")))
+                                                          names))))
+                               (complete-with-action action choices string pred)))
+                           nil t)))
+       (list id (cdr (assoc choice choices)))))
+   gandalf-pr-mode)
+  (gandalf--toggle-reaction id content))
+
 ;;;; Suggestions
 
 (defun gandalf--suggestion-target (comment)
@@ -3204,7 +3457,8 @@ merged unseen."
     ("e" "Edit description" gandalf-edit-description)
     ("s" "Submit review" gandalf-submit-review)
     ("A" "Apply suggestion" gandalf-apply-suggestion)
-    ("R" "Resolve/unresolve thread" gandalf-toggle-resolved)]
+    ("R" "Resolve/unresolve thread" gandalf-toggle-resolved)
+    ("+" "React with emoji" gandalf-react)]
    ["Reviewers"
     ("v" "Request reviewers" gandalf-request-review)
     ("V" "Run local agent" gandalf-agent-review)]

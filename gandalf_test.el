@@ -1253,6 +1253,113 @@ Binary files a/logo.png and b/logo.png differ
               (should-error (gandalf-toggle-resolved) :type 'user-error))
           (kill-buffer buf))))))
 
+;;;; Reactions
+
+(defun gandalf-test--logged-p (&rest strings)
+  "Return non-nil if the fake gh log contains all of STRINGS.
+Calls with multi-line arguments span several lines of the log."
+  (let ((log (string-join (gandalf-test--calls) "\n")))
+    (cl-every (lambda (s) (string-search s log)) strings)))
+
+(ert-deftest gandalf-test-react-completion ()
+  "The emoji is chosen by its name, shown with the emoji in front."
+  (let ((gandalf--pr '((id . "PR_1")))
+        (gandalf--reactions nil)
+        table chosen)
+    (cl-letf (((symbol-function 'gandalf--ensure-loaded) #'ignore)
+              ((symbol-function 'gandalf--toggle-reaction)
+               (lambda (id content) (setq chosen (list id content))))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt coll &rest _) (setq table coll) "rocket")))
+      (call-interactively #'gandalf-react))
+    (should (equal chosen '("PR_1" "ROCKET")))
+    (let ((md (cdr (funcall table "" nil 'metadata))))
+      (should (eq (alist-get 'category md) 'gandalf-reaction))
+      (should (equal (funcall (alist-get 'affixation-function md) '("rocket"))
+                     '(("rocket" "🚀 " "")))))
+    ;; Typing part of the name completes to it.
+    (let ((completion-styles '(basic substring flex)))
+      (should (equal (completion-all-completions "rock" table nil 4) '("rocket" . 0)))
+      (should (member "thumbs up +1" (completion-all-completions "thup" table nil 4)))
+      (should (member "heart" (completion-all-completions "hrt" table nil 3))))))
+
+(ert-deftest gandalf-test-reactions ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((text (buffer-string)))
+              ;; Only reactions someone made are shown.
+              (should (string-match-p "This PR fixes the imports[^🚀]*🚀 2" text))
+              (should (string-match-p "Thanks![^❤]*❤️ 1" text))
+              (should (string-match-p "Please use a constant[^👍]*👍 3" text))
+              (should-not (string-match-p "👀" text)))
+            (goto-char (point-min))
+            (search-forward "🚀 2")
+            (let ((pos (match-beginning 0)))
+              (should (eq (get-text-property pos 'face) 'gandalf-reaction-mine))
+              ;; Hovering with the mouse shows them in the echo area too.
+              (let (shown)
+                (cl-letf (((symbol-function 'message)
+                           (lambda (fmt &rest args) (setq shown (apply #'format fmt args)))))
+                  (should-not (funcall (get-text-property pos 'help-echo) nil buf pos))
+                  (gandalf-test--wait (lambda () shown) 2)
+                  (should (equal shown "🚀 me, bob"))))
+              ;; Moving onto a reaction says who made it.
+              (should (memq #'gandalf--show-reactors post-command-hook))
+              (goto-char pos)
+              (let (shown)
+                (cl-letf (((symbol-function 'message)
+                           (lambda (fmt &rest args) (setq shown (apply #'format fmt args)))))
+                  (gandalf--show-reactors)
+                  (should (equal shown "🚀 me, bob"))
+                  ;; Not repeated while staying on the same reaction.
+                  (setq shown nil)
+                  (gandalf--show-reactors)
+                  (should-not shown)))
+              ;; Clicking a reaction you made removes it.
+              (push-button pos))
+            (gandalf-test--wait
+             (lambda () (gandalf-test--logged-p "-f id=PR_42 -f content=ROCKET" "removeReaction")))
+            ;; + reacts to the comment at point.
+            (goto-char (point-min))
+            (search-forward "Please use a constant")
+            (should (equal (car (gandalf--reaction-subject)) "PRRC_100"))
+            ;; Each review comment has its own React link, after its reactions.
+            (should (search-forward "👍 3 [React]" nil t))
+            (should (search-forward "Agreed" nil t))
+            (should (search-forward "[React]" (line-end-position 2) t))
+            (should (eq (key-binding "+") #'gandalf-react))
+            ;; The [React] button asks for the emoji and reacts to its comment.
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (prompt &rest _)
+                         (should (string-match-p "carol's comment" prompt))
+                         "hooray")))
+              (push-button (match-beginning 0)))
+            (gandalf-test--wait
+             (lambda () (gandalf-test--logged-p "-f id=PRRC_101 -f content=HOORAY" "addReaction")))
+            (gandalf-react "PRRC_100" "HEART")
+            (gandalf-test--wait
+             (lambda () (gandalf-test--logged-p "-f id=PRRC_100 -f content=HEART" "addReaction")))
+            ;; Conversation comments, and the PR elsewhere.
+            (goto-char (point-min))
+            (search-forward "Thanks!")
+            (should (equal (car (gandalf--reaction-subject)) "IC_1"))
+            (goto-char (point-min))
+            (should (equal (gandalf--reaction-subject) '("PR_42" . "the pull request"))))
+        (kill-buffer buf)))))
+
+(ert-deftest gandalf-test-reactions-optional ()
+  "The PR renders without reactions if they cannot be fetched."
+  (gandalf-test--with-fake-gh
+    (let ((process-environment (cons "FAKE_GH_NO_GRAPHQL=1" process-environment)))
+      (let ((buf (gandalf-test--open-pr)))
+        (unwind-protect
+            (with-current-buffer buf
+              (should (string-match-p "Please use a constant" (buffer-string)))
+              (should-not (string-match-p "👍" (buffer-string))))
+          (kill-buffer buf))))))
+
 ;;;; Syntax highlighting
 
 (ert-deftest gandalf-test-mode-for-path ()

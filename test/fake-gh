@@ -29,6 +29,10 @@ case "$1" in
       case "$*" in
         *resolveReviewThread*) echo '{"data":{}}' ;;
         *addPullRequestReviewThreadReply*) echo '{"data":{}}' ;;
+        *addReaction*|*removeReaction*) echo '{"data":{}}' ;;
+        *reactionGroups*)
+          if [ -n "$FAKE_GH_NO_GRAPHQL" ]; then echo "GraphQL: forbidden" >&2; exit 1; fi
+          cat "$d/reactions.json" ;;
         *reviewThreads*)
           if [ -n "$FAKE_GH_NO_GRAPHQL" ]; then echo "GraphQL: forbidden" >&2; exit 1; fi
           cat "$d/threads.json" ;;
