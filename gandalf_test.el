@@ -975,6 +975,50 @@ Binary files a/logo.png and b/logo.png differ
           gandalf--repo "acme/widgets")
     (should-error (gandalf--repo-root) :type 'user-error)))
 
+(ert-deftest gandalf-test-src-dir ()
+  (with-temp-buffer
+    (setq gandalf--repo "Performance/ifga-api"
+          gandalf--pr '((url . "https://skybert.ghe.com/Performance/ifga-api/pull/1")))
+    (let ((gandalf-src-base-dir nil))
+      (should (equal (gandalf--src-dir) (expand-file-name "~/src/skybert/rivendell/ifga-api/"))))
+    (let ((gandalf-src-base-dir "~/src"))
+      (should (equal (gandalf--src-dir) (expand-file-name "~/src/ifga-api/"))))
+    (setq gandalf--pr '((url . "https://github.com/acme/widgets/pull/1"))
+          gandalf--repo "acme/widgets")
+    (let ((gandalf-src-base-dir nil))
+      (should (equal (gandalf--src-dir) (expand-file-name "~/src/github/acme/widgets/"))))))
+
+(ert-deftest gandalf-test-repo-root-from-src-dir ()
+  "Files are found in the conventional checkout when not opened from one."
+  (let* ((base (make-temp-file "gandalf-src" t))
+         (repo (expand-file-name "ifga-api" base)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "src" repo) t)
+          (let ((default-directory repo))
+            (call-process "git" nil nil nil "init" "-q")
+            (call-process "git" nil nil nil "remote" "add" "origin"
+                          "skybert@skybert.ghe.com:Performance/ifga-api.git"))
+          (with-temp-file (expand-file-name "src/main.go" repo)
+            (insert "package main\n\nfunc main() {}\n"))
+          (with-temp-buffer
+            (setq gandalf--dir temporary-file-directory
+                  gandalf--repo "Performance/ifga-api"
+                  gandalf--pr '((url . "https://skybert.ghe.com/Performance/ifga-api/pull/1")))
+            (let ((gandalf-src-base-dir base))
+              (should (equal (gandalf--repo-root) (file-name-as-directory repo)))
+              ;; RET on a diff line visits that line of the local file.
+              (insert (propertize "+func main() {}\n" 'gandalf-path "src/main.go" 'gandalf-new 3))
+              (goto-char (point-min))
+              (save-window-excursion
+                (gandalf-visit-file)
+                (should (equal buffer-file-name (expand-file-name "src/main.go" repo)))
+                (should (= (line-number-at-pos) 3))
+                (kill-buffer)))
+            (let ((gandalf-src-base-dir (expand-file-name "elsewhere" base)))
+              (should-error (gandalf--repo-root) :type 'user-error))))
+      (delete-directory base t))))
+
 (ert-deftest gandalf-test-fold-blocks ()
   "Threads, reviews and comments fold individually with TAB."
   (gandalf-test--with-fake-gh

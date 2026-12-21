@@ -149,6 +149,19 @@ The repository must allow the method."
                  (const :tag "Squash and merge" squash)
                  (const :tag "Rebase and merge" rebase)))
 
+(defcustom gandalf-src-base-dir nil
+  "Directory where local checkouts of repositories are looked for.
+When nil, a repository is looked for in ~/src/HOST/ORG/REPO, where
+HOST is the first part of the GitHub host name and ORG is the
+organization in lower case, so skybert.ghe.com:Performance/ifga-api is
+looked for in ~/src/skybert/rivendell/ifga-api.  When a directory, the
+repository is looked for directly inside it, as DIRECTORY/REPO.
+
+This is used when the pull request was not opened from inside a
+checkout of its repository, for instance to visit files with RET."
+  :type '(choice (const :tag "~/src/HOST/ORG/REPO" nil)
+                 (directory :tag "DIRECTORY/REPO")))
+
 (defcustom gandalf-reviewer-candidates '("@copilot")
   "Reviewers offered by `gandalf-request-review'.
 Users are given by login, teams as ORG/TEAM, and GitHub's Copilot
@@ -2461,22 +2474,37 @@ Headings and hunks hidden in folded sections are skipped."
 (defun gandalf--remote-matches-p (root repo)
   "Return non-nil if a git remote of the checkout at ROOT is REPO."
   (let ((default-directory root)
-        (re (concat "[:/]" (regexp-quote repo) "\\(?:\\.git\\)?/?\\'")))
+        (re (concat "[:/]" (regexp-quote repo) "\\(?:\\.git\\)?/?\\'"))
+        (case-fold-search t))
     (with-temp-buffer
       (and (eq 0 (ignore-errors (process-file "git" nil t nil "remote" "-v")))
            (cl-some (lambda (l) (let ((f (split-string l)))
                                   (and (cadr f) (string-match-p re (cadr f)))))
                     (split-string (buffer-string) "\n" t))))))
 
+(defun gandalf--src-dir ()
+  "Return where the pull request's repository is checked out by convention.
+See `gandalf-src-base-dir'."
+  (pcase-let* ((`(,org ,name) (split-string gandalf--repo "/"))
+               (base (gandalf--web-base))
+               (host (and (string-match "//\\([^/.:]+\\)" base) (match-string 1 base))))
+    (file-name-as-directory
+     (if gandalf-src-base-dir
+         (expand-file-name name gandalf-src-base-dir)
+       (expand-file-name (concat host "/" (downcase org) "/" name) "~/src")))))
+
 (defun gandalf--repo-root ()
   "Return the root of the local checkout of the pull request's repository.
-Signal a user error if `gandalf--dir' is not inside one."
-  (let ((root (and gandalf--dir (locate-dominating-file gandalf--dir ".git"))))
-    (unless (and root (gandalf--remote-matches-p root gandalf--repo))
-      (user-error "%s is not inside a checkout of %s"
-                  (abbreviate-file-name (or gandalf--dir default-directory))
-                  gandalf--repo))
-    root))
+That is the checkout `gandalf--dir' is in, or else the one where
+`gandalf-src-base-dir' says it is.  Signal a user error if neither
+is a checkout of the repository."
+  (let ((root (and gandalf--dir (locate-dominating-file gandalf--dir ".git")))
+        (src (gandalf--src-dir)))
+    (cond ((and root (gandalf--remote-matches-p root gandalf--repo)) root)
+          ((and (file-directory-p src) (gandalf--remote-matches-p src gandalf--repo)) src)
+          (t (user-error "No checkout of %s found in %s%s"
+                         gandalf--repo (abbreviate-file-name src)
+                         (if gandalf-src-base-dir "" "; see `gandalf-src-base-dir'"))))))
 
 (defun gandalf--goto-section (key)
   "Move to the heading of the section KEY, unfolding it if folded."

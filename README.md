@@ -101,6 +101,23 @@ Blistering fast navigation: hit `n` and `p` to jump to the next and
 previous section. If you're inside code diff, the shortcuts take you
 to the next and previous hunk.
 
+# Local checkouts
+
+Hitting `RET` on a diff line takes you to that line in your local
+checkout of the repository. Unless you opened the PR from inside a
+checkout, Gandalf looks for it in `~/src/<host>/<org>/<repo>`, where
+`<host>` is the first part of the GitHub domain and `<org>` is the
+organization in lower case. So `skybert.ghe.com:Rivendell/ifga-api` is
+looked for in `~/src/skybert/rivendell/ifga-api`.
+
+If you keep all your checkouts in one directory, set:
+
+```lisp
+(setq gandalf-src-base-dir "~/src")
+```
+
+and `skybert.ghe.com:Rivendell/ifga-api` is looked for in `~/src/ifga-api`.
+
 # Debugging Gandalf
 
 Gandalf will produce more verbose logs, helping you debugging
