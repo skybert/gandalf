@@ -1307,14 +1307,23 @@ Calls with multi-line arguments span several lines of the log."
                   (should (equal shown "🚀 me, bob"))))
               ;; Moving onto a reaction says who made it.
               (should (memq #'gandalf--show-reactors post-command-hook))
-              (goto-char pos)
-              (let (shown)
+              (let (shown echo)
                 (cl-letf (((symbol-function 'message)
-                           (lambda (fmt &rest args) (setq shown (apply #'format fmt args)))))
+                           (lambda (fmt &rest args) (setq shown (apply #'format fmt args))))
+                          ((symbol-function 'current-message) (lambda () echo)))
+                  ;; On the emoji, the count and between them.
+                  (dolist (p (list pos (1+ pos) (+ pos 2)))
+                    (goto-char p)
+                    (setq shown nil)
+                    (gandalf--show-reactors)
+                    (should (equal shown "🚀 me, bob")))
+                  ;; Not shown again while still showing.
+                  (setq shown nil echo "🚀 me, bob")
                   (gandalf--show-reactors)
-                  (should (equal shown "🚀 me, bob"))
-                  ;; Not repeated while staying on the same reaction.
-                  (setq shown nil)
+                  (should-not shown)
+                  ;; Nothing off a reaction.
+                  (goto-char (point-min))
+                  (setq echo nil)
                   (gandalf--show-reactors)
                   (should-not shown)))
               ;; Clicking a reaction you made removes it.

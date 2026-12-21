@@ -2972,16 +2972,14 @@ Each button toggles your own reaction of that kind."
             'action (lambda (_) (gandalf--toggle-reaction id content))))))
      groups "  ")))
 
-(defvar-local gandalf--last-reactors nil
-  "The reactors last shown by `gandalf--show-reactors'.")
-
 (defun gandalf--show-reactors ()
   "Show who made the reaction at point in the echo area.
-Run from `post-command-hook' in `gandalf-pr-mode'."
-  (let ((who (get-text-property (point) 'gandalf-reactors)))
-    (when (and who (not (eq who gandalf--last-reactors)))
-      (gandalf--echo-reactors who))
-    (setq gandalf--last-reactors who)))
+Run from `post-command-hook' in `gandalf-pr-mode'.  Each command
+clears the echo area, so this shows them again after every command
+on a reaction, unless they are still showing."
+  (when-let* ((who (get-text-property (point) 'gandalf-reactors)))
+    (unless (equal (current-message) who)
+      (gandalf--echo-reactors who))))
 
 (defun gandalf--echo-reactors (who)
   "Show WHO, the people behind a reaction, in the echo area."
