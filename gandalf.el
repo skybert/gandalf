@@ -53,6 +53,7 @@
 ;;   A   apply the suggested change at point
 ;;   R   resolve the comment thread at point (or unresolve it)
 ;;   +   react with an emoji to the comment at point, or the PR
+;;   E   edit your own comment or review at point
 ;;   w   copy the web URI of the thing at point (comment, line, PR)
 ;;   M   merge the pull request, when it is ready to be merged
 ;;   v   request reviewers, including agents such as @copilot
@@ -153,7 +154,7 @@ The repository must allow the method."
   "Directory where local checkouts of repositories are looked for.
 When nil, a repository is looked for in ~/src/HOST/ORG/REPO, where
 HOST is the first part of the GitHub host name and ORG is the
-organization in lower case, so skybert.ghe.com:Performance/ifga-api is
+organization in lower case, so skybert.ghe.com:Rivendell/ifga-api is
 looked for in ~/src/skybert/rivendell/ifga-api.  When a directory, the
 repository is looked for directly inside it, as DIRECTORY/REPO.
 
@@ -475,6 +476,7 @@ for.  HOST is the GitHub host.  Other KEYS are as for `gandalf--gh'."
 
 (defconst gandalf--reactions-query
   "query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id reactionGroups { ...R }
@@ -491,6 +493,17 @@ fragment R on ReactionGroup {
   reactors(first: 10) { totalCount nodes { ... on User { login } ... on Bot { login } } }
 }"
   "GraphQL query for the reactions on a pull request and its comments.")
+
+(defconst gandalf--update-comment-mutations
+  '(("IC" . "mutation($id: ID!, $body: String!) {
+  updateIssueComment(input: {id: $id, body: $body}) { issueComment { id } } }")
+    ("PRRC" . "mutation($id: ID!, $body: String!) {
+  updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body}) {
+    pullRequestReviewComment { id } } }")
+    ("PRR" . "mutation($id: ID!, $body: String!) {
+  updatePullRequestReview(input: {pullRequestReviewId: $id, body: $body}) {
+    pullRequestReview { id } } }"))
+  "GraphQL mutations editing a comment, by the prefix of its node id.")
 
 (defconst gandalf--add-reaction-mutation
   "mutation($id: ID!, $content: ReactionContent!) {
@@ -555,7 +568,9 @@ It maps the database id of each thread's first comment to the thread."
                                        .reviewThreads.nodes))))
             (dolist (n nodes)
               (when-let* ((id (alist-get 'id n)))
-                (puthash id (alist-get 'reactionGroups n) table)))))))
+                (puthash id (alist-get 'reactionGroups n) table)))))
+        (when .data.viewer.login
+          (puthash :viewer .data.viewer.login table))))
     table))
 
 ;;;; Small helpers
@@ -1092,6 +1107,7 @@ viewerCanUnresolve and resolvedBy.")
   "A" #'gandalf-apply-suggestion
   "R" #'gandalf-toggle-resolved
   "+" #'gandalf-react
+  "E" #'gandalf-edit-comment
   "v" #'gandalf-request-review
   "V" #'gandalf-agent-review
   "k" #'gandalf-checkout
@@ -2097,12 +2113,15 @@ the branch up to date if the base branch requires that."
                       (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
                                        "Reply, quoting this review"))
                     (gandalf--react-button)
+                    (gandalf--edit-button .author.login .id .body "review")
                     (insert "\n"))))
                (when .url
                  (put-text-property start (point) 'gandalf-uri .url))
                (when .id
                  (put-text-property start (point) 'gandalf-reaction-subject
-                                    (cons .id (format "%s's review" (or .author.login "ghost"))))))))))
+                                    (cons .id (format "%s's review" (or .author.login "ghost"))))
+                 (put-text-property start (point) 'gandalf-editable
+                                    (list .id .author.login .body "review"))))))))
       (insert "\n"))))
 
 (defun gandalf--insert-conversation (comments)
@@ -2127,12 +2146,15 @@ the branch up to date if the base branch requires that."
                 (gandalf--button "Reply" (lambda () (gandalf--quote-reply author body))
                                  "Reply, quoting this comment"))
               (gandalf--react-button)
+              (gandalf--edit-button .author.login .id .body "comment")
               (insert "\n")))
            (when .url
              (put-text-property start (point) 'gandalf-uri .url))
            (when .id
              (put-text-property start (point) 'gandalf-reaction-subject
-                                (cons .id (format "%s's comment" (or .author.login "ghost"))))))))
+                                (cons .id (format "%s's comment" (or .author.login "ghost"))))
+             (put-text-property start (point) 'gandalf-editable
+                                (list .id .author.login .body "comment"))))))
      (insert "  ")
      (gandalf--button "Add comment" #'gandalf-conversation-comment
                       "Add a comment to the conversation")
@@ -2263,8 +2285,23 @@ Resolved threads start folded, like on GitHub."
                 (member key gandalf--auto-folded))
            (setq gandalf--folded (delete key gandalf--folded)
                  gandalf--auto-folded (delete key gandalf--auto-folded))))
-    (dolist (c thread)
-      (gandalf--insert-comment c))
+    (let ((buttons
+           (lambda ()
+             (gandalf--button "Reply" (lambda () (gandalf--reply-to root (car (last thread))))
+                              "Reply to this thread")
+             (cond
+              ((and (alist-get 'isResolved info) (alist-get 'viewerCanUnresolve info))
+               (insert " ")
+               (gandalf--button "Unresolve" (lambda () (gandalf--set-resolved root nil))
+                                "Mark this conversation as unresolved"))
+              ((and info (not (alist-get 'isResolved info)) (alist-get 'viewerCanResolve info))
+               (insert " ")
+               (gandalf--button "Resolve" (lambda () (gandalf--set-resolved root t))
+                                "Resolve this conversation"))))))
+      (dolist (c (butlast thread))
+        (gandalf--insert-comment c))
+      ;; The thread's buttons share the line of the last comment's buttons.
+      (gandalf--insert-comment (car (last thread)) buttons))
     (when (alist-get 'isResolved info)
       (save-excursion
         (goto-char start)
@@ -2273,22 +2310,6 @@ Resolved threads start folded, like on GitHub."
                                     (if-let* ((by (let-alist info .resolvedBy.login)))
                                         (concat " by " by) ""))
                             'face 'gandalf-good))))
-    (let ((bstart (point)))
-      (gandalf--button "Reply" (lambda () (gandalf--reply-to root (car (last thread))))
-                       "Reply to this thread")
-      (cond
-       ((and (alist-get 'isResolved info) (alist-get 'viewerCanUnresolve info))
-        (insert " ")
-        (gandalf--button "Unresolve" (lambda () (gandalf--set-resolved root nil))
-                         "Mark this conversation as unresolved"))
-       ((and info (not (alist-get 'isResolved info)) (alist-get 'viewerCanResolve info))
-        (insert " ")
-        (gandalf--button "Resolve" (lambda () (gandalf--set-resolved root t))
-                         "Resolve this conversation")))
-      (insert "\n")
-      (add-text-properties bstart (point)
-                           (list 'line-prefix (gandalf--comment-prefix)
-                                 'wrap-prefix (gandalf--comment-prefix))))
     (gandalf--make-foldable key
                             start
                             (save-excursion (goto-char start) (forward-line 1) (point))
@@ -2299,8 +2320,10 @@ Resolved threads start folded, like on GitHub."
     (unless (alist-get 'isResolved info)
       (put-text-property start (1+ start) 'gandalf-unresolved-start t))))
 
-(defun gandalf--insert-comment (comment)
-  "Insert review COMMENT."
+(defun gandalf--insert-comment (comment &optional thread-buttons)
+  "Insert review COMMENT.
+THREAD-BUTTONS, if non-nil, is a function inserting the buttons of
+the thread, which go first on the comment's line of buttons."
   (let-alist comment
     (let ((prefix (gandalf--comment-prefix))
           (start (point))
@@ -2314,11 +2337,17 @@ Resolved threads start folded, like on GitHub."
                  ""))
        prefix)
       (gandalf--insert-indented (gandalf--markdown .body .body_html) prefix)
-      (when .node_id
-        (let ((line (gandalf--reactions-line .node_id))
+      (when (or .node_id thread-buttons)
+        (let ((line (and .node_id (gandalf--reactions-line .node_id)))
               (bstart (point)))
           (when line (insert line " "))
-          (gandalf--button "React" #'gandalf--react-at-point "Add or remove a reaction on this comment")
+          (when thread-buttons
+            (funcall thread-buttons)
+            (when .node_id (insert " ")))
+          (when .node_id
+            (gandalf--button "React" #'gandalf--react-at-point
+                             "Add or remove a reaction on this comment")
+            (gandalf--edit-button .user.login .node_id .body "comment"))
           (insert "\n")
           (add-text-properties bstart (point) (list 'line-prefix prefix 'wrap-prefix prefix))))
       (when suggestions
@@ -2333,7 +2362,9 @@ Resolved threads start folded, like on GitHub."
       (add-text-properties start (point) (list 'gandalf-comment comment))
       (when .node_id
         (put-text-property start (point) 'gandalf-reaction-subject
-                           (cons .node_id (format "%s's comment" (or .user.login "ghost"))))))))
+                           (cons .node_id (format "%s's comment" (or .user.login "ghost"))))
+        (put-text-property start (point) 'gandalf-editable
+                           (list .node_id .user.login .body "comment"))))))
 
 (defun gandalf--fontify-body (body)
   "Return comment BODY with suggestion blocks highlighted."
@@ -2953,6 +2984,61 @@ INITIAL is the initial text of the comment."
                       :errback done)))
      :allow-empty (equal event "approve"))))
 
+;;;; Editing comments
+
+(defun gandalf--viewer ()
+  "Return your GitHub login, or nil if it is not known yet."
+  (and gandalf--reactions (gethash :viewer gandalf--reactions)))
+
+(defun gandalf--own-p (login)
+  "Return non-nil if LOGIN is you."
+  (and login (equal login (gandalf--viewer))))
+
+(defun gandalf--edit-button (login id body what)
+  "Insert a button editing comment ID with BODY, if LOGIN is you.
+WHAT describes it, like \"comment\" or \"review\"."
+  (when (and id (gandalf--own-p login))
+    (insert " ")
+    (gandalf--button "Edit" (lambda () (gandalf--edit-comment id body what))
+                     (format "Edit your %s" what))))
+
+(defun gandalf--edit-comment (id body what)
+  "Edit the comment or review ID, whose text is BODY, described by WHAT."
+  (let* ((buf (current-buffer))
+         (mutation (or (cdr (assoc (car (split-string id "_")) gandalf--update-comment-mutations))
+                       (user-error "Cannot edit this %s" what))))
+    (gandalf--compose
+     (format "Edit your %s" what)
+     (lambda (text done)
+       (gandalf--with-live-buffer buf
+         (gandalf--graphql
+          mutation `((id . ,id) (body . ,text))
+          :callback (lambda (pages)
+                      (let-alist (car pages)
+                        (if .errors
+                            (funcall done (mapconcat (lambda (e) (alist-get 'message e))
+                                                     .errors "; "))
+                          (funcall done nil)
+                          (gandalf--message "Your %s was updated" what)
+                          (gandalf--with-live-buffer buf (gandalf-refresh)))))
+          :errback done)))
+     :initial (gandalf--normalize body))))
+
+(defun gandalf-edit-comment ()
+  "Edit your own comment or review at point."
+  (interactive nil gandalf-pr-mode)
+  (gandalf--ensure-loaded)
+  (pcase-let ((`(,id ,login ,body ,what)
+               (or (get-text-property (point) 'gandalf-editable)
+                   (let ((root (get-text-property (point) 'gandalf-thread)))
+                     (and root (let-alist root (list .node_id .user.login .body "comment"))))
+                   (user-error "Not on a comment"))))
+    (cond ((null (gandalf--viewer))
+           (user-error "Your GitHub login is not known yet; try g"))
+          ((not (gandalf--own-p login))
+           (user-error "You can only edit your own comments"))
+          (t (gandalf--edit-comment id body what)))))
+
 ;;;; Reactions
 
 (defconst gandalf--reaction-emojis
@@ -3484,7 +3570,8 @@ merged unseen."
     ("s" "Submit review" gandalf-submit-review)
     ("A" "Apply suggestion" gandalf-apply-suggestion)
     ("R" "Resolve/unresolve thread" gandalf-toggle-resolved)
-    ("+" "React with emoji" gandalf-react)]
+    ("+" "React with emoji" gandalf-react)
+    ("E" "Edit your comment" gandalf-edit-comment)]
    ["Reviewers"
     ("v" "Request reviewers" gandalf-request-review)
     ("V" "Run local agent" gandalf-agent-review)]

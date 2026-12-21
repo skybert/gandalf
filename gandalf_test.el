@@ -977,8 +977,8 @@ Binary files a/logo.png and b/logo.png differ
 
 (ert-deftest gandalf-test-src-dir ()
   (with-temp-buffer
-    (setq gandalf--repo "Performance/ifga-api"
-          gandalf--pr '((url . "https://skybert.ghe.com/Performance/ifga-api/pull/1")))
+    (setq gandalf--repo "Rivendell/ifga-api"
+          gandalf--pr '((url . "https://skybert.ghe.com/Rivendell/ifga-api/pull/1")))
     (let ((gandalf-src-base-dir nil))
       (should (equal (gandalf--src-dir) (expand-file-name "~/src/skybert/rivendell/ifga-api/"))))
     (let ((gandalf-src-base-dir "~/src"))
@@ -998,13 +998,13 @@ Binary files a/logo.png and b/logo.png differ
           (let ((default-directory repo))
             (call-process "git" nil nil nil "init" "-q")
             (call-process "git" nil nil nil "remote" "add" "origin"
-                          "skybert@skybert.ghe.com:Performance/ifga-api.git"))
+                          "skybert@skybert.ghe.com:Rivendell/ifga-api.git"))
           (with-temp-file (expand-file-name "src/main.go" repo)
             (insert "package main\n\nfunc main() {}\n"))
           (with-temp-buffer
             (setq gandalf--dir temporary-file-directory
-                  gandalf--repo "Performance/ifga-api"
-                  gandalf--pr '((url . "https://skybert.ghe.com/Performance/ifga-api/pull/1")))
+                  gandalf--repo "Rivendell/ifga-api"
+                  gandalf--pr '((url . "https://skybert.ghe.com/Rivendell/ifga-api/pull/1")))
             (let ((gandalf-src-base-dir base))
               (should (equal (gandalf--repo-root) (file-name-as-directory repo)))
               ;; RET on a diff line visits that line of the local file.
@@ -1296,6 +1296,48 @@ Binary files a/logo.png and b/logo.png differ
               (search-forward "Please use a constant")
               (should-error (gandalf-toggle-resolved) :type 'user-error))
           (kill-buffer buf))))))
+
+;;;; Editing comments
+
+(ert-deftest gandalf-test-edit-own-comment ()
+  (gandalf-test--with-fake-gh
+    (let ((buf (gandalf-test--open-pr)))
+      (unwind-protect
+          (with-current-buffer buf
+            (gandalf-test--wait (lambda () (gandalf--viewer)))
+            (should (equal (gandalf--viewer) "carol"))
+            ;; Only carol's own comment gets an Edit link.
+            (goto-char (point-min))
+            (search-forward "Please use a constant")
+            (should-not (search-forward "[Edit]" (save-excursion (search-forward "Agreed")) t))
+            (should-error (gandalf-edit-comment) :type 'user-error)
+            (goto-char (point-min))
+            (search-forward "Thanks!")
+            (should-error (gandalf-edit-comment) :type 'user-error)
+            (goto-char (point-min))
+            (search-forward "Agreed")
+            (should (search-forward "[Edit]" (line-end-position 2) t))
+            ;; The link opens the comment for editing and saves it.
+            (push-button (match-beginning 0))
+            (let ((compose (window-buffer (selected-window))))
+              (should (string-match-p "gandalf-compose" (buffer-name compose)))
+              (with-current-buffer compose
+                (should (equal (buffer-string) "Agreed"))
+                (erase-buffer)
+                (insert "Agreed, thanks")
+                (gandalf-compose-send)))
+            ;; The thread's buttons share a line with the last comment's.
+            (with-current-buffer buf
+              (goto-char (point-min))
+              (search-forward "Agreed")
+              (forward-line 1)
+              (should (string-match-p "\\`\\[Reply\\] \\[Resolve\\] \\[React\\] \\[Edit\\]\\'"
+                                      (buffer-substring-no-properties
+                                       (point) (line-end-position)))))
+            (gandalf-test--wait
+             (lambda () (gandalf-test--logged-p "updatePullRequestReviewComment"
+                                                "-f id=PRRC_101" "-f body=Agreed, thanks"))))
+        (kill-buffer buf)))))
 
 ;;;; Reactions
 
