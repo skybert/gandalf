@@ -433,6 +433,36 @@ Binary files a/logo.png and b/logo.png differ
                   (should (eq (selected-window) win))))))
         (kill-buffer buf)))))
 
+(ert-deftest gandalf-test-commit-font-lock ()
+  "The headers and message of a commit are highlighted as such, not as diff."
+  (with-temp-buffer
+    (gandalf-commit-mode)
+    (let ((inhibit-read-only t))
+      (insert "From abc123ffffffff Mon Sep 17 00:00:00 2001\n"
+              "From: Carol C <carol@example.com>\n"
+              "Date: Tue, 1 Dec 2026 10:00:00 +0000\n"
+              "Subject: [PATCH] Print c\n\n"
+              "- Drop b\n+ Add c\n\n"
+              "---\n src/main.go | 2 +-\n\n"
+              "diff --git a/src/main.go b/src/main.go\n"
+              "--- a/src/main.go\n+++ b/src/main.go\n"
+              "@@ -10,2 +11,2 @@ func main() {\n"
+              " \tfmt.Println(\"a\")\n-\tfmt.Println(\"b\")\n+\tfmt.Println(\"c\")\n"))
+    (setq gandalf--commit-preamble-end (gandalf--commit-find-preamble-end))
+    (font-lock-ensure)
+    (cl-flet ((face (s) (goto-char (point-min)) (search-forward s)
+                (ensure-list (get-text-property (match-beginning 0) 'face))))
+      (should (memq 'gandalf-commit-hash (face "abc123ffffffff")))
+      (should (memq 'gandalf-commit-header-name (face "From:")))
+      (should (memq 'gandalf-commit-author (face "Carol C")))
+      (should (memq 'gandalf-commit-date (face "Tue, 1 Dec")))
+      (should (memq 'gandalf-commit-subject (face "Print c")))
+      (should-not (memq 'diff-removed (face "Drop b")))
+      (should-not (memq 'diff-added (face "Add c")))
+      ;; The diff itself is still a diff.
+      (should (memq 'diff-removed (face "fmt.Println(\"b\")")))
+      (should (memq 'diff-added (face "fmt.Println(\"c\")"))))))
+
 (ert-deftest gandalf-test-checks-fold-when-green ()
   (let ((gandalf--folded nil) (gandalf--unfolded nil))
     (with-temp-buffer
@@ -1093,6 +1123,36 @@ Binary files a/logo.png and b/logo.png differ
                   (ensure-list (get-text-property (string-search "-old" out) 'face out))))
     (should (memq 'gandalf-suggestion
                   (ensure-list (get-text-property (string-search "+new" out) 'face out))))))
+
+(ert-deftest gandalf-test-details-fold ()
+  "Closed details start folded, like in a browser; open ones do not."
+  (with-temp-buffer
+    (let ((gandalf--folded nil) (gandalf--unfolded nil) (gandalf--auto-folded nil)
+          (html (concat "<p>No open issues 🎉</p>"
+                        "<details><summary>3 resolved since last review</summary>"
+                        "<ul><li>Reject missing tokens</li><li>Reject non-strings</li></ul></details>"
+                        "<details open=\"\"><summary>1 open finding</summary>"
+                        "<ul><li>Keep auth_time</li></ul></details>"
+                        "<p>Review effort: Balanced</p>")))
+      (gandalf--insert-indented (gandalf--render-html html) "  ")
+      (add-to-invisibility-spec '(gandalf-fold . t))
+      (cl-flet ((hidden (s) (goto-char (point-min)) (search-forward s)
+                  (invisible-p (match-beginning 0))))
+        (should-not (hidden "No open issues"))
+        (should-not (hidden "3 resolved since last review"))
+        (should (hidden "Reject missing tokens"))
+        (should (hidden "Reject non-strings"))
+        (should-not (hidden "1 open finding"))
+        (should-not (hidden "Keep auth_time"))
+        (should-not (hidden "Review effort"))
+        ;; TAB on the summary unfolds it, and that survives a re-render.
+        (goto-char (point-min))
+        (search-forward "3 resolved")
+        (gandalf-toggle-section)
+        (should-not (hidden "Reject missing tokens"))
+        (erase-buffer)
+        (gandalf--insert-indented (gandalf--render-html html) "  ")
+        (should-not (hidden "Reject missing tokens"))))))
 
 (ert-deftest gandalf-test-markdown-fallback ()
   (let ((gandalf--html nil))

@@ -226,6 +226,18 @@ diff.  Be concise.  Here is the pull request:\n"
   "Face for pending reviews and checks.")
 (defface gandalf-button '((t :inherit (link shadow) :underline t))
   "Face for reply and comment links.")
+(defface gandalf-commit-hash '((t :inherit font-lock-constant-face))
+  "Face for the hash of the commit shown in a commit buffer.")
+(defface gandalf-commit-header-name '((t :inherit font-lock-keyword-face))
+  "Face for header names, such as From: and Date:, in a commit buffer.")
+(defface gandalf-commit-author '((t :inherit font-lock-function-name-face))
+  "Face for the author of the commit shown in a commit buffer.")
+(defface gandalf-commit-date '((t :inherit font-lock-string-face))
+  "Face for the date of the commit shown in a commit buffer.")
+(defface gandalf-commit-subject '((t :inherit bold))
+  "Face for the subject of the commit shown in a commit buffer.")
+(defface gandalf-commit-message '((t :inherit default))
+  "Face for the message of the commit shown in a commit buffer.")
 
 ;;;; Buffer state
 
@@ -1333,19 +1345,50 @@ fetched alongside; if that fails the raw markdown is shown."
     (insert (if (dom-attr dom 'checked) "☑ " "☐ "))))
 
 (defun gandalf--shr-tag-details (dom)
-  "Render the details element DOM with its summary first."
-  (let ((summary (car (dom-by-tag dom 'summary))))
+  "Render the details element DOM with its summary first.
+The summary and the end are marked so `gandalf--fold-details' can
+make the rest foldable under the summary, starting folded unless
+DOM has the open attribute, as in a browser."
+  (let ((summary (car (dom-by-tag dom 'summary)))
+        ;; A fresh cons per element, told apart with `eq'.
+        (id (cons (and (dom-attr dom 'open) t) nil)))
     (shr-ensure-newline)
     (when summary
       (let ((start (point)))
         (insert "▸ ")
         (shr-generic summary)
-        (add-face-text-property start (point) 'bold t))
+        (add-face-text-property start (point) 'bold t)
+        (put-text-property start (point) 'gandalf-details id))
       (shr-ensure-newline))
     (dolist (child (dom-children dom))
       (unless (eq child summary)
         (if (stringp child) (shr-insert child) (shr-descend child))))
-    (shr-ensure-newline)))
+    (shr-ensure-newline)
+    (when (and summary (> (point) (point-min)))
+      (put-text-property (1- (point)) (point) 'gandalf-details-end id))))
+
+(defun gandalf--fold-details (start end)
+  "Make the details elements rendered between START and END foldable.
+Closed ones start folded, unless the user has unfolded them."
+  (save-excursion
+    (goto-char start)
+    (let (match)
+      (while (setq match (text-property-search-forward 'gandalf-details nil nil t))
+        (let* ((id (prop-match-value match))
+               (hstart (save-excursion (goto-char (prop-match-beginning match))
+                                       (line-beginning-position)))
+               (bstart (save-excursion (goto-char (prop-match-end match))
+                                       (min end (1+ (line-end-position)))))
+               (close (let ((p bstart))
+                        (while (and p (< p end)
+                                    (not (eq (get-text-property p 'gandalf-details-end) id)))
+                          (setq p (next-single-property-change p 'gandalf-details-end nil end)))
+                        (and p (< p end) p)))
+               (bend (if close (1+ close) end))
+               (key (format "details:%s" (md5 (buffer-substring-no-properties hstart bend)))))
+          (unless (or (car id) (member key gandalf--unfolded) (member key gandalf--folded))
+            (push key gandalf--folded))
+          (gandalf--make-foldable key hstart bstart bend))))))
 
 (defun gandalf--render-html (html)
   "Return HTML rendered by `shr' as a string with text properties."
@@ -1493,7 +1536,8 @@ PROPS are added as text properties."
   (let ((start (point)))
     (insert text "\n")
     (add-text-properties start (point)
-                         (append (list 'line-prefix prefix 'wrap-prefix prefix) props))))
+                         (append (list 'line-prefix prefix 'wrap-prefix prefix) props))
+    (gandalf--fold-details start (point))))
 
 (defun gandalf--section (key heading body-fn)
   "Insert a foldable section identified by KEY.
@@ -1627,6 +1671,56 @@ source."
   "q" #'gandalf-commit-quit
   "g" #'gandalf-commit-refresh)
 
+(defvar-local gandalf--commit-preamble-end nil
+  "End of the headers and message before the diff in a commit buffer.")
+
+(defun gandalf--commit-find-preamble-end ()
+  "Return where the headers and message of the patch shown end.
+That is the --- line before the diffstat, or else the first diff."
+  (save-excursion
+    (goto-char (point-min))
+    (when (looking-at-p "From [0-9a-f]+ ")
+      (let ((diff (if (re-search-forward "^diff " nil t)
+                      (match-beginning 0)
+                    (point-max))))
+        (goto-char diff)
+        (if (re-search-backward "^---$" nil t) (match-beginning 0) diff)))))
+
+(defun gandalf--commit-preamble-matcher (regexp)
+  "Return a font-lock matcher for REGEXP before the diff only."
+  (lambda (limit)
+    (when gandalf--commit-preamble-end
+      (re-search-forward regexp (min limit gandalf--commit-preamble-end) t))))
+
+(defun gandalf--commit-message-matcher (limit)
+  "Match the preamble from point to LIMIT, so diff faces are undone there."
+  (when (and gandalf--commit-preamble-end (< (point) gandalf--commit-preamble-end))
+    (let ((end (min limit gandalf--commit-preamble-end)))
+      (set-match-data (list (point) end))
+      (goto-char end)
+      t)))
+
+(defvar gandalf--commit-font-lock-keywords
+  `((gandalf--commit-message-matcher (0 'gandalf-commit-message t))
+    (,(gandalf--commit-preamble-matcher "^\\(From\\) \\([0-9a-f]+\\) \\(.*\\)$")
+     (1 'gandalf-commit-header-name t)
+     (2 'gandalf-commit-hash t)
+     (3 'gandalf-hint t))
+    (,(gandalf--commit-preamble-matcher "^\\(From:\\) \\(.*\\)$")
+     (1 'gandalf-commit-header-name t)
+     (2 'gandalf-commit-author t))
+    (,(gandalf--commit-preamble-matcher "^\\(Date:\\) \\(.*\\)$")
+     (1 'gandalf-commit-header-name t)
+     (2 'gandalf-commit-date t))
+    (,(gandalf--commit-preamble-matcher
+       "^\\(Subject:\\) \\(\\[PATCH[^]]*\\] \\)?\\(.*\\(?:\n[ \t].*\\)*\\)$")
+     (1 'gandalf-commit-header-name t)
+     (2 'gandalf-hint t t)
+     (3 'gandalf-commit-subject t)))
+  "Font-lock keywords for the headers and message of a commit buffer.
+They come after those of `diff-mode' and override them, as lines of
+the message such as bullets would otherwise look like diff lines.")
+
 (define-derived-mode gandalf-commit-mode diff-mode "Gandalf-Commit"
   "Major mode showing a commit of a pull request, with its headers and diff.
 It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
@@ -1640,6 +1734,9 @@ It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
   (setq diff-mode-read-only t)
   (setq-local minor-mode-overriding-map-alist
               (list (cons 'diff-mode-read-only gandalf-commit-read-only-map)))
+  (setq-local font-lock-defaults
+              (cons (append diff-font-lock-keywords gandalf--commit-font-lock-keywords)
+                    (cdr diff-font-lock-defaults)))
   (setq-local revert-buffer-function (lambda (&rest _) (gandalf-commit-refresh))))
 
 (defun gandalf--open-commit (commit)
@@ -1670,6 +1767,7 @@ It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
         (oid (alist-get 'oid gandalf--commit)))
     (let ((inhibit-read-only t))
       (erase-buffer)
+      (setq gandalf--commit-preamble-end nil)
       (insert (propertize (format "Loading commit %s…\n" oid) 'face 'gandalf-hint)))
     (setq mode-line-process " loading…")
     ;; The patch media type gives the commit headers, message and diff
@@ -1684,6 +1782,8 @@ It is a read-only `diff-mode' buffer, like the ones `vc-diff' makes.
                      (let ((inhibit-read-only t))
                        (erase-buffer)
                        (insert (string-replace "\r\n" "\n" patch))
+                       (setq gandalf--commit-preamble-end (gandalf--commit-find-preamble-end))
+                       (font-lock-flush)
                        (goto-char (point-min))
                        (set-buffer-modified-p nil))
                      (setq mode-line-process nil)))
